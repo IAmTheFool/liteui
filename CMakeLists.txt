@@ -8,21 +8,20 @@ if(NOT WIN32)
 endif()
 
 # ------------------------------------------------------------------------
-# liteui::liteui — header-only INTERFACE library (liteui.hpp).
+# liteui::liteui — the compiled library (STATIC).
 #
-# The implementation lives in the same header, guarded by
-# LITEUI_IMPLEMENTATION. Each executable must define it in EXACTLY ONE .cpp:
+# The public headers live in include/liteui/ (umbrella: <liteui/liteui.hpp>)
+# and the implementation is compiled into the library, so consumers do:
 #
-#     #define LITEUI_IMPLEMENTATION
-#     #include "liteui.hpp"
-#
-# Consumers do:
 #     add_subdirectory(path/to/liteui)          # or FetchContent
 #     target_link_libraries(app PRIVATE liteui::liteui)
 #
-# Because the implementation is compiled inside the consumer, the platform
-# libraries (Win32/D2D, or Wayland/Cairo/EGL/...) are all INTERFACE: they
-# propagate to whatever links liteui.
+#     #include <liteui/liteui.hpp>
+#
+# The platform libraries (Win32/D2D, or Wayland/Cairo/EGL/...) belong to the
+# library, not to its consumers: they are collected in the internal
+# liteui_platform target and linked PRIVATE. The public headers never include
+# platform SDK headers.
 #
 # This variant VENDORS the generated xdg-shell / xdg-decoration protocol
 # bindings under platform/wayland-protocols/ (checked into git). A
@@ -60,16 +59,31 @@ endif()
 # configure fails with a FATAL_ERROR.
 # ------------------------------------------------------------------------
 
-add_library(liteui INTERFACE)
-add_library(liteui::liteui ALIAS liteui)
-
-target_include_directories(liteui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_features(liteui INTERFACE cxx_std_23)
+# Everything that compiles the implementation needs: the platform libraries,
+# the vendored Wayland bindings, C++23 and UTF-8 source encoding. Internal.
+# liteui links it PRIVATE; so does liteui_internal, which the unit tests use to
+# compile the implementation themselves (see tests/CMakeLists.txt).
+add_library(liteui_platform INTERFACE)
+target_compile_features(liteui_platform INTERFACE cxx_std_23)
 
 # String literals such as "\u23AF" (glyph icons) must be UTF-8 on MSVC, which
 # otherwise encodes narrow literals in the system code page.
 if(MSVC)
-    target_compile_options(liteui INTERFACE /utf-8)
+    target_compile_options(liteui_platform INTERFACE /utf-8)
+endif()
+
+# Library-wide switches. In the single-header days a program #defined these
+# before including the header; now the library is built once, so they are
+# CMake options (they apply to everything that consumes the library).
+option(LITEUI_NO_DPI_AWARENESS
+       "Windows: don't make the process DPI aware (the app manages it itself)" OFF)
+option(LITEUI_NO_PNG_SCALE16
+       "Linux: don't use libpng's 16->8 bit scaling (png_set_scale_16)" OFF)
+if(LITEUI_NO_DPI_AWARENESS)
+    target_compile_definitions(liteui_platform INTERFACE LITEUI_NO_DPI_AWARENESS)
+endif()
+if(LITEUI_NO_PNG_SCALE16)
+    target_compile_definitions(liteui_platform INTERFACE LITEUI_NO_PNG_SCALE16)
 endif()
 
 # Linux Canvas nodes always render with the OpenGL ES 3.0 backend (GPU;
@@ -80,7 +94,7 @@ endif()
 set(LITEUI_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/wayland-protocols")
 
 if(WIN32)
-    target_link_libraries(liteui INTERFACE
+    target_link_libraries(liteui_platform INTERFACE
         user32
         gdi32
         d3d11
@@ -195,10 +209,10 @@ else()
         target_include_directories(liteui_wayland_protocols PUBLIC ${LITEUI_PROTO_DIR})
         target_compile_options(liteui_wayland_protocols PRIVATE -w)
 
-        target_link_libraries(liteui INTERFACE liteui_wayland_protocols)
+        target_link_libraries(liteui_platform INTERFACE liteui_wayland_protocols)
     endif()
 
-    target_link_libraries(liteui INTERFACE
+    target_link_libraries(liteui_platform INTERFACE
         PkgConfig::WAYLAND
         PkgConfig::WAYLAND_CURSOR
         PkgConfig::WAYLAND_EGL
@@ -211,6 +225,21 @@ else()
         PkgConfig::JPEG
     )
 endif()
+
+# ------------------------------------------------------------------------
+# The library itself.
+# ------------------------------------------------------------------------
+add_library(liteui STATIC
+    src/liteui_impl.cpp
+)
+add_library(liteui::liteui ALIAS liteui)
+
+target_include_directories(liteui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(liteui PUBLIC cxx_std_23)
+if(MSVC)
+    target_compile_options(liteui PUBLIC /utf-8)
+endif()
+target_link_libraries(liteui PRIVATE liteui_platform)
 
 # ------------------------------------------------------------------------
 # Everything below is TOP-LEVEL ONLY: projects that pull liteui in via
@@ -267,6 +296,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
         include(LiteuiTests)
         liteui_prepare_sanitizers()
+
+        # Transitional : the core test executable
+        # compiles src/liteui_impl.cpp itself so it can reach the internals the
+        # public headers don't declare. It links this instead of liteui::liteui.
+        add_library(liteui_internal INTERFACE)
+        target_link_libraries(liteui_internal INTERFACE liteui_platform)
+        target_include_directories(liteui_internal INTERFACE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
         add_subdirectory(tests)
     endif()

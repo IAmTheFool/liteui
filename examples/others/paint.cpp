@@ -18,7 +18,7 @@
 // CanvasContext::getImageData, which liteui.hpp notes is unsupported on
 // Windows), and means a saved file re-opens at full quality at any zoom.
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <cmath>
 #include <fstream>

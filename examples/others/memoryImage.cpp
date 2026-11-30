@@ -1,6 +1,6 @@
 // src/main.cpp
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include <cstdio>
 #include <filesystem>
 #include <functional>

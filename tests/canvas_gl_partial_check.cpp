@@ -63,9 +63,9 @@
 #include <concepts>
 #include <ranges>
 #include <iterator>
-#define LITEUI_IMPLEMENTATION
 #define private public
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
+#include "../src/liteui_impl.cpp"
 #undef private
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -167,7 +167,7 @@ int main() {
   CHECK(is(at(img,W,2,2),10,20,30,255)); CHECK(is(at(img,W,40,40),0,0,0,0));
 
 
-  // ================= Phase B: app-owned Textures on the real GL path =========
+  // ================= App-owned Textures on the real GL path =========
   {
     auto t = std::make_shared<CanvasTexture>(8, 8, PixelFormat::RGBA8_UNORM, TextureAlpha::Premultiplied);
     auto fillRect=[&](int x,int y,int w,int h,uint8_t R,uint8_t G,uint8_t B){

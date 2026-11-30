@@ -7,8 +7,7 @@
 // dominate. Numbers depend on the machine; compare runs on the SAME machine
 // before and after a change.
 
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <algorithm>
 #include <chrono>

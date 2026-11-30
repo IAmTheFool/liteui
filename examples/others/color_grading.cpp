@@ -22,7 +22,7 @@
 // state.onChange to re-render the image whenever a value changes.
 // The State object must outlive ui.run().
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <algorithm>
 #include <array>

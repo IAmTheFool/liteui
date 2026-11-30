@@ -1,4 +1,4 @@
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 int main() {
   enum class Theme { Light, Dark, Sepia };

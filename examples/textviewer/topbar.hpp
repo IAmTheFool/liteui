@@ -5,8 +5,7 @@
 //
 //   [ title ............ drag area ............ ][-][□][x]
 //
-//   #define LITEUI_IMPLEMENTATION
-//   #include "liteui.hpp"
+//   //   #include <liteui/liteui.hpp>
 //   #include "topbar.hpp"
 //   ...
 //   root.style.direction = FlexDirection::Column;
@@ -17,7 +16,7 @@
 // a quick second press toggles maximize. Glyph icons for now.
 #pragma once
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <chrono>
 #include <functional>

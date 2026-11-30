@@ -4,7 +4,7 @@
 // and a full-window TextArea below it. Ctrl+S writes the current
 // contents to "untitled.txt" in the working directory.
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <fstream>
 #include <memory>

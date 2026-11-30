@@ -1,2940 +1,11 @@
-// liteui.hpp
+// src/liteui_impl.cpp
 //
-// Single-header, cross-platform window / UI library.
-//
-// USAGE
-//   Include this file wherever you need the API (it only pulls in a few
-//   standard headers, so it is cheap). In EXACTLY ONE .cpp file of your
-//   program, define LITEUI_IMPLEMENTATION before including it; that is the
-//   one translation unit that compiles the platform backend (Win32 /
-//   Wayland+Cairo+Pango+EGL) and sees the platform headers:
-//
-//       // ui.cpp
-//       #define LITEUI_IMPLEMENTATION
-//       #include "liteui.hpp"
-//
-//   A program with a single .cpp file just does both in that file.
-//   With CMake, linking liteui::liteui supplies the include path, C++23 and
-//   the platform libraries, but you still define LITEUI_IMPLEMENTATION in
-//   one .cpp of each executable.
-//
-// Platform members/methods are selected at compile time via #ifdef.
+// The whole liteui implementation in one translation unit.
 
-#ifndef LITEUI_HPP_INCLUDED
-#define LITEUI_HPP_INCLUDED
-
-#define LITEUI_VERSION_MAJOR 0
-#define LITEUI_VERSION_MINOR 10
+#include <liteui/liteui.hpp>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <exception>
-#include <functional>
-#include <limits>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <span>
-#include <string>
-#include <type_traits>
-#include <unordered_map>
-#include <utility>
-#include <variant>
-#include <vector>
-
-// Opaque platform types referenced (by pointer only) from View::Computed, so
-// the public part of this header never needs the platform SDK headers.
-#if defined(_WIN32)
-struct IDWriteTextLayout;
-struct ID2D1Bitmap;
-struct ID2D1Bitmap1;
-#else
-typedef struct _cairo_surface cairo_surface_t;
-#endif
-
-// Plain RGBA color, one byte per channel (alpha defaults to 255).
-struct Color {
-  uint8_t r = 0, g = 0, b = 0, a = 255;
-  bool operator==(const Color &) const = default;
-};
-
-// Which button an event refers to (a pen tip or finger counts as Left). Keys
-// the per-button press tracking in the pointer router and selects which of a
-// View's onClick / onAuxClick / onContextMenu gets fired.
-//
-// `None` is what PointerEvent::button holds on events where no button
-// changed state (moves, wheel, enter/leave). It is deliberately LAST so the
-// numeric values of Left/Middle/Right (used as array indices) are unchanged.
-enum class MouseButton { Left, Middle, Right, None };
-
-// Bit for a button in PointerEvent::buttons (Left = 1, Middle = 2, Right = 4;
-// None = 0). Note this is NOT the DOM's `buttons` bit order (which puts
-// right before middle) — it simply follows the enum order.
-constexpr uint8_t buttonBit(MouseButton b) {
-  return b == MouseButton::None
-             ? uint8_t{0}
-             : static_cast<uint8_t>(1u << static_cast<int>(b));
-}
-
-// Logical key identity, independent of platform scancode/VK. Extend as
-// needed — this covers what a typical text field / shortcut system wants.
-enum class Key {
-  Unknown = 0,
-  A,
-  B,
-  C,
-  D,
-  E,
-  F,
-  G,
-  H,
-  I,
-  J,
-  K,
-  L,
-  M,
-  N,
-  O,
-  P,
-  Q,
-  R,
-  S,
-  T,
-  U,
-  V,
-  W,
-  X,
-  Y,
-  Z,
-  N0,
-  N1,
-  N2,
-  N3,
-  N4,
-  N5,
-  N6,
-  N7,
-  N8,
-  N9,
-  F1,
-  F2,
-  F3,
-  F4,
-  F5,
-  F6,
-  F7,
-  F8,
-  F9,
-  F10,
-  F11,
-  F12,
-  Enter,
-  Escape,
-  Backspace,
-  Tab,
-  Space,
-  Delete,
-  Left,
-  Right,
-  Up,
-  Down,
-  Home,
-  End,
-  PageUp,
-  PageDown,
-  Shift,
-  Control,
-  Alt,
-  Super,
-  Minus,
-  Equal,
-  LeftBracket,
-  RightBracket,
-  Backslash,
-  Semicolon,
-  Quote,
-  Comma,
-  Period,
-  Slash,
-  Grave,
-};
-
-struct KeyModifiers {
-  bool shift = false, ctrl = false, alt = false, super = false;
-  bool operator==(const KeyModifiers &) const = default;
-};
-
-struct KeyEvent {
-  Key key = Key::Unknown;
-  KeyModifiers mods;
-};
-
-// ---------------------------------------------------------------------------
-// Pointer events (modelled on the DOM pointer-events API).
-//
-// Dispatch model, written down once:
-//
-//  * Down / move / up / click / wheel go to the DEEPEST view under the pointer
-//    that has a handler for that event, then BUBBLE to its ancestors (also
-//    only those with a handler) until a handler calls e.stopPropagation().
-//    A Position::Absolute view bubbles to its parent in the tree, like the
-//    DOM, not to whatever happens to be painted beneath it.
-//  * Views without a handler are transparent to the pointer; so are disabled
-//    views.
-//  * Capture: a press captures the pointer. The capture target is the view
-//    that called stopPropagation() in its onPointerDown, or, if none did, the
-//    deepest view whose onPointerDown ran. While any button is held, moves
-//    and the final up go to the capture target (then bubble from it) even
-//    when the pointer is outside it. It ends when the last button is
-//    released, or via onPointerCancel (focus loss, OS taking over the mouse).
-//    onPointerCancel is NOT fired for a view that is being destroyed (a
-//    keyed-list rebuild, setRoot()): the view may already be gone.
-//  * onPointerEnter / onPointerLeave do not bubble. They follow the same
-//    hover flag that drives Style::hoverColor, so they are purely geometric
-//    and are not suppressed while another view holds capture.
-//  * onClick fires for the LEFT button only, and only if the release lands on
-//    the same view the press did. Middle = onAuxClick, right = onContextMenu
-//    (fired on release). onDoubleClick follows a second left click within
-//    500 ms and 4 px; PointerEvent::clickCount holds the running count.
-//  * onWheel: if no handler calls stopPropagation(), the wheel falls through
-//    to the existing overflow scrolling.
-//  * Pen and touch use the same events. A pen tip touching down, or a finger,
-//    is MouseButton::Left (so clicks and double-clicks work for them with no
-//    extra code); the pen's barrel button is Right and its second barrel
-//    button Middle; the eraser end sets PointerEvent::eraser. Each pen tool
-//    and finger has its own pointerId, capture, and click pairing. A pen
-//    reports hover (moves with buttons == 0, pressure 0) before and after
-//    contact and drives onPointerEnter/Leave and hover colours like a mouse;
-//    a finger has no hover, so it only produces events while it is down.
-//    Touch panning of scrollable content (Style::contentPanEnabled) and
-//    scrollbar grabs work for fingers and pens as for the mouse, one pointer
-//    at a time. onPointerCancel is also what a touch gets when the system
-//    takes it over (a compositor gesture, a lost capture).
-//  * Coordinates in an event are rewritten for each view the event reaches:
-//    x/y are local to the view whose handler is running; windowX/windowY
-//    are not.
-// ---------------------------------------------------------------------------
-enum class PointerType : uint8_t { Mouse, Pen, Touch };
-
-// The mouse cursor shown over a view; see Style::cursor. The names follow
-// CSS's `cursor` keywords. `Inherit` (the default) means "use my parent's";
-// the root's fallback is `Default`.
-enum class Cursor : uint8_t {
-  Inherit,    // CSS `inherit`/`auto`: take the nearest ancestor's cursor
-  Default,    // the ordinary arrow
-  None,       // hide the cursor
-  Pointer,    // hand, for things that are clickable
-  Text,       // I-beam
-  Crosshair,
-  Move,       // four-way arrows
-  Grab,       // open hand
-  Grabbing,   // closed hand
-  NotAllowed,
-  Wait,       // busy, blocks the UI
-  Progress,   // busy, but still interactive
-  Help,
-  ResizeEW,   // <->
-  ResizeNS,
-  ResizeNESW, // diagonal
-  ResizeNWSE,
-  ZoomIn,
-  ZoomOut,
-};
-
-// One position sample of a pointer, in WINDOW coordinates (see
-// PointerEvent::coalesced and PointerEvent::toLocal).
-struct PointerSample {
-  float x = 0, y = 0;
-  float pressure = 0;
-  float tiltX = 0, tiltY = 0, twist = 0;
-  uint64_t timeMs = 0;
-};
-
-struct PointerEvent {
-  float x = 0, y = 0;         // local to the view whose handler is running
-  float windowX = 0, windowY = 0;
-  // Which pointer this is. The mouse is always 1; every pen tool and every
-  // finger contact gets its own id for as long as it exists, so several
-  // touches can be in flight at once, each with its own capture and clicks.
-  uint32_t pointerId = 1;
-  // The primary pointer of its type: the mouse; the first finger that went
-  // down (until it lifts); a pen.
-  bool isPrimary = true;
-  MouseButton button = MouseButton::None; // the button that changed (down/up)
-  uint8_t buttons = 0;        // bitmask (buttonBit) of buttons currently held,
-                              // AFTER this event's change
-  KeyModifiers mods;
-  PointerType type = PointerType::Mouse;
-  float pressure = 0.5f;      // 0..1 (mouse: 0.5 while a button is held, else 0)
-  float tiltX = 0, tiltY = 0, twist = 0;
-  bool eraser = false;
-  uint8_t clickCount = 0;     // onClick / onDoubleClick only; 0 elsewhere
-  uint64_t timeMs = 0;        // monotonic milliseconds (arbitrary epoch)
-
-  // onPointerMove only: EVERY position the pointer reported since the
-  // previous move event, oldest first, ending with this event's own position
-  // — so a fast pen stroke loses no samples even though handlers run once per
-  // frame. Always at least one entry on a move; empty on other events. Valid
-  // only while the handler runs: copy what you need. Window coordinates; use
-  // toLocal() for the view the handler belongs to.
-  std::span<const PointerSample> coalesced;
-  PointerSample toLocal(PointerSample sample) const {
-    sample.x += x - windowX;
-    sample.y += y - windowY;
-    return sample;
-  }
-
-  // Stops this event from reaching any further (ancestor) view.
-  void stopPropagation() { stopped_ = true; }
-  bool propagationStopped() const { return stopped_; }
-  // True if `b` is currently held.
-  bool held(MouseButton b) const { return (buttons & buttonBit(b)) != 0; }
-  // A copy that hasn't been stopped yet (for firing a second event off the
-  // same data, e.g. onDoubleClick after onClick).
-  PointerEvent fresh() const {
-    PointerEvent c = *this;
-    c.stopped_ = false;
-    return c;
-  }
-
-private:
-  bool stopped_ = false;
-};
-
-struct WheelEvent {
-  float x = 0, y = 0;         // local to the view whose handler is running
-  float windowX = 0, windowY = 0;
-  float dx = 0, dy = 0;       // pixels; +dy = content scrolls down, +dx = right
-  bool precise = false;       // trackpad-style pixel deltas vs. a notched
-                              // wheel. Backends that cannot tell leave false.
-  KeyModifiers mods;
-  uint64_t timeMs = 0;
-
-  // Stops bubbling AND suppresses the built-in overflow scrolling.
-  void stopPropagation() { stopped_ = true; }
-  bool propagationStopped() const { return stopped_; }
-
-private:
-  bool stopped_ = false;
-};
-
-using PointerHandler = std::function<void(PointerEvent &)>;
-using WheelHandler = std::function<void(WheelEvent &)>;
-
-// ---- File / text drop ----------------------------------------------------
-// Something dragged in from another application (a file manager, a browser,
-// an editor) and dropped on the window. Views opt in with onDrop; onDragEnter /
-// onDragOver / onDragLeave let the same view show a highlight.
-//
-//  * The target is the DEEPEST enabled view under the pointer that has an
-//    onDrop handler (disabled views are transparent, like pointer events).
-//    Only that one view is told: nothing bubbles. When no view qualifies, the
-//    window-level LiteUI::setFileDropHandler gets the drop instead, if set.
-//  * onDragEnter fires when the drag first reaches the target (followed at
-//    once by an onDragOver with the entry position), onDragOver on every
-//    motion inside it, onDragLeave when it moves to another target,
-//    leaves the window, or is dropped (onDragLeave runs right BEFORE onDrop,
-//    so a highlight is always cleared). None of them bubble.
-//  * A drag is only accepted (drop cursor/effect "copy") over a target or
-//    when a window-level handler exists; elsewhere the OS shows "not allowed".
-//  * `paths` and `text` are only filled in onDrop. Before the drop, only
-//    `hasFiles` / `hasText` say what is being dragged (Wayland cannot read
-//    the data before the drop).
-//  * `paths` are absolute UTF-8 file-system paths. `text` is dropped text, or
-//    the URL(s) one per line when a URI list holds no files.
-//  * Handlers run on the UI thread and should return quickly: on Windows the
-//    dragging application waits for them. Start long work elsewhere.
-//  * Nothing is moved, deleted or opened: the drop is always a "copy".
-struct DropEvent {
-  float x = 0, y = 0; // local to the view whose handler is running
-  float windowX = 0, windowY = 0;
-  bool hasFiles = false; // the drag carries files
-  bool hasText = false;  // the drag carries text or a URL
-  std::vector<std::string> paths; // onDrop only
-  std::string text;               // onDrop only
-  KeyModifiers mods;
-};
-using DropHandler = std::function<void(DropEvent &)>;
-
-// The type of View::onClick (and Canvas::onClick). Accepts either
-//   [&](PointerEvent &e) { ... }   // bubbles to ancestors unless the handler
-//                                  // calls e.stopPropagation()
-//   [&] { ... }                    // short form: runs, then ENDS bubbling
-//                                  // (a no-argument handler cannot call
-//                                  // stopPropagation(), so it is taken to have
-//                                  // handled the click)
-class PointerCallback {
-public:
-  PointerCallback() = default;
-  PointerCallback(std::nullptr_t) {}
-  template <class F>
-    requires(!std::is_same_v<std::decay_t<F>, PointerCallback> &&
-             !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
-             (std::is_invocable_v<std::decay_t<F> &, PointerEvent &> ||
-              std::is_invocable_v<std::decay_t<F> &>))
-  PointerCallback(F &&f) {
-    if constexpr (std::is_invocable_v<std::decay_t<F> &, PointerEvent &>) {
-      fn_ = std::forward<F>(f);
-    } else {
-      endsBubbling_ = true;
-      fn_ = [g = std::forward<F>(f)](PointerEvent &) mutable { g(); };
-    }
-  }
-  explicit operator bool() const { return static_cast<bool>(fn_); }
-  void operator()(PointerEvent &e) const { fn_(e); }
-  // Direct call without an event.
-  void operator()() const {
-    PointerEvent e;
-    fn_(e);
-  }
-  // True if constructed from a no-argument callable (see above).
-  bool endsBubbling() const { return endsBubbling_; }
-
-private:
-  std::function<void(PointerEvent &)> fn_;
-  bool endsBubbling_ = false;
-};
-
-// Width (vertical bar) / height (horizontal bar) of a scrollbar's track, in
-// pixels. Shared between the layout engine (which reserves this much space
-// out of a scroll container's content box on whichever edges show a bar)
-// and both renderers (which draw the track/thumb at exactly this size) —
-// keeping it in one place means layout and painting can never disagree
-// about how much room a bar takes up.
-constexpr float kScrollbarThickness = 12.0f;
-
-// A field settable as either a fixed value or a callback polled after each
-// dispatched event (see checkForUpdates) — lets author code write
-// `x = "hello";` or `x = []{ return someVar; };` through plain assignment.
-template <class T> using Dynamic = std::variant<T, std::function<T()>>;
-
-// What every read site outside checkForUpdates should call: the stored
-// value directly if it's static (always fresh, no indirection), or `cache`
-// — the last value checkForUpdates polled from the callback — if dynamic.
-template <class T>
-inline const T &resolveDynamic(const Dynamic<T> &field, const T &cache) {
-  if (auto *v = std::get_if<T>(&field))
-    return *v;
-  return cache;
-}
-
-// For a Dynamic<> field built from a source that's inherently never a
-// callback (Canvas::setFont's plain params, a TextInput's
-// plain fields, ...) — no polled cache exists or is needed for these, so
-// there's nothing to fall back to. Throws (via std::get) if that
-// assumption is ever violated, rather than silently resolving to a wrong
-// default.
-template <class T> inline const T &resolveStatic(const Dynamic<T> &field) {
-  return std::get<T>(field);
-}
-
-// ---------------- Layout engine: Size / Style / View ----------------
-
-// A size along one axis. Fixed/Percentage are self-explanatory; Fit sizes
-// to the sum/max of children (like CSS's "auto" on a flex item); Full fills
-// whatever space the parent gives along that axis (like width: 100%, but
-// resolved from available space rather than the parent's own size).
-struct Size {
-  enum class Kind { Fixed, Percentage, Fit, Full };
-  Kind kind = Kind::Fit;
-  float value = 0; // pixels for Fixed, 0-100 for Percentage; unused otherwise
-
-  static Size pixel(float v) { return {Kind::Fixed, v}; }
-  static Size percentage(float v) { return {Kind::Percentage, v}; }
-  static Size fit() { return {Kind::Fit, 0}; }
-  static Size full() { return {Kind::Full, 0}; }
-};
-
-enum class FlexDirection { Row, Column };
-enum class Justify {
-  Start,
-  End,
-  Center,
-  SpaceBetween,
-  SpaceAround,
-  SpaceEvenly
-};
-
-enum class Align { Start, End, Center, Stretch };
-
-// Whether children that overflow the main axis wrap onto additional lines.
-enum class FlexWrap { NoWrap, Wrap };
-
-// How multiple flex lines are distributed along the cross axis. Only
-// meaningful when FlexWrap::Wrap actually produces more than one line;
-// with a single line this reduces to Stretch filling crossAvail (matching
-// the old un-wrapped behavior) or the others packing that one line at the
-// start.
-enum class AlignContent {
-  Start,
-  End,
-  Center,
-  SpaceBetween,
-  SpaceAround,
-  SpaceEvenly,
-  Stretch
-};
-
-struct EdgeInsets {
-  float top = 0, right = 0, bottom = 0, left = 0;
-  static EdgeInsets all(float v) { return {v, v, v, v}; }
-  bool operator==(const EdgeInsets &) const = default;
-};
-
-enum class Position { Static, Absolute };
-
-// display:none analog — a false-y node is skipped entirely by layout,
-// paint, and hit-testing, everywhere Position::Absolute is already
-// skipped for being "out of flow". Space is NOT reserved.
-enum class Display { Flex, None };
-
-// visibility:hidden analog — layout still reserves the node's space and
-// siblings flow around it normally; only paint/hit-test/hover skip it.
-enum class Visibility { Visible, Hidden };
-
-// CSS-style overflow behavior for one axis of a container. Visible (the
-// default) behavior: children are never clipped and never
-// scroll, regardless of how big they get. Hidden clips children to the
-// container's box but offers no scrollbar/interaction. Scroll always
-// clips *and* always shows that axis's scrollbar, even if content
-// currently fits. Auto clips and shows the scrollbar only when content
-// actually exceeds the viewport on that axis.
-enum class Overflow { Visible, Hidden, Scroll, Auto };
-
-struct Style {
-  Dynamic<Size> width = Size::fit();
-  Dynamic<Size> height = Size::fit();
-
-  // Clamp bounds applied (in pixels) after width/height above are resolved.
-  // Defaults impose no constraint. maxWidth < minWidth (or the height
-  // equivalent) is treated as maxWidth == minWidth rather than producing a
-  // negative range.
-  float minWidth = 0;
-  float maxWidth = std::numeric_limits<float>::infinity();
-  float minHeight = 0;
-  float maxHeight = std::numeric_limits<float>::infinity();
-
-  Dynamic<EdgeInsets> margin;
-  Dynamic<EdgeInsets> padding;
-
-  FlexDirection direction = FlexDirection::Row;
-  Justify justifyContent = Justify::Start;
-  Align alignItems = Align::Stretch;
-  float gap = 0;
-  FlexWrap flexWrap = FlexWrap::NoWrap;
-  AlignContent alignContent = AlignContent::Stretch;
-
-  float flexGrow = 0;
-  float flexShrink = 1;
-
-  Dynamic<Color> backgroundColor = Color{0, 0, 0, 0};
-  Dynamic<float> borderWidth = 0.0f;
-  Dynamic<Color> borderColor = Color{0, 0, 0};
-  Dynamic<float> borderRadius = 0.0f;
-
-  // Applied instead of backgroundColor while the pointer is over this
-  // view. Set directly by the app; isHovered itself is derived
-  // automatically by LiteUI::updateHover from pointer position, never
-  // app-sourced.
-  std::optional<Color> hoverColor;
-
-  // The mouse cursor while the pointer is over this view. Inherited: a view
-  // with Cursor::Inherit (the default) shows its parent's cursor, so setting
-  // it once on a container covers everything inside. While a view holds
-  // pointer capture (a press with an onPointerDown) the
-  // capture target's cursor is shown wherever the pointer goes, so a drag
-  // keeps its "grabbing"/resize cursor outside the view. A window-edge resize
-  // handle still wins over this. Accepts a plain value or a callback, like
-  // the other Dynamic<> style fields:
-  //   v.style.cursor = Cursor::Pointer;
-  //   v.style.cursor = [&] { return tool == Tool::Brush ? Cursor::Crosshair
-  //                                                      : Cursor::Default; };
-  Dynamic<Cursor> cursor = Cursor::Inherit;
-
-  // Absolute children are pulled out of flex distribution entirely and
-  // placed against the parent's content box using left/top/right/bottom.
-  // NaN means "unset" for each edge. If width/height is Fit and both
-  // opposing edges are set, size is derived from them (contentW - left -
-  // right); otherwise size resolves normally (Fixed/Percentage/Fit/Full)
-  // against the containing block, same as an in-flow child would.
-  Position position = Position::Static;
-  Dynamic<float> left = std::numeric_limits<float>::quiet_NaN();
-  Dynamic<float> top = std::numeric_limits<float>::quiet_NaN();
-  Dynamic<float> right = std::numeric_limits<float>::quiet_NaN();
-  Dynamic<float> bottom = std::numeric_limits<float>::quiet_NaN();
-  Dynamic<int> zIndex = 0;
-
-  // When either axis is non-Visible, this view becomes a scroll container:
-  // its children are measured at their natural size (not squeezed to fit)
-  // and clipped+offset by the view's live scroll position. See
-  // View::Computed::scrollX/scrollY and the "Scrolling" section of the
-  // layout engine below for how the two axes are handled independently.
-  Overflow overflowX = Overflow::Visible;
-  Overflow overflowY = Overflow::Visible;
-  bool contentPanEnabled = true;
-  bool wheelScrollEnabled = true;
-
-  Dynamic<std::optional<Color>> scrollTrackColor;
-  Dynamic<std::optional<Color>> scrollThumbColor;
-  bool scrollbarAutoHide = false;
-  Dynamic<Display> display = Display::Flex;
-  Dynamic<Visibility> visibility = Visibility::Visible;
-  bool escapeClip = false; // absolute: ignore scrollable ancestors' clip
-};
-
-// ---------------- Text: author-facing, leaf-only ----------------
-enum class FontWeight : int {
-  Thin = 100,
-  ExtraLight = 200,
-  Light = 300,
-  Regular = 400,
-  Medium = 500,
-  SemiBold = 600,
-  Bold = 700,
-  ExtraBold = 800,
-  Black = 900
-};
-enum class FontStyle { Normal, Italic };
-enum class TextAlign { Start, Center, End, Justify };
-enum class TextOverflow { Clip, Ellipsis };
-enum class TextWrap { Wrap, NoWrap };
-
-// Internal mirror of Text's styling fields, stored on the View a Text
-// flattens into (see View::toView below). Kept as its own struct so View
-// doesn't have to duplicate every Text field under a different name.
-struct TextStyle {
-  Dynamic<float> fontSize = 16.0f;
-  Dynamic<FontWeight> fontWeight = FontWeight::Regular;
-  Dynamic<FontStyle> fontStyle = FontStyle::Normal;
-  std::string fontFamily; // empty = platform default UI font
-  Dynamic<Color> color = Color{0, 0, 0};
-  TextAlign align = TextAlign::Start;
-  TextOverflow overflow = TextOverflow::Clip;
-  TextWrap wrap = TextWrap::Wrap;
-  float lineHeight = 0; // 0 = auto from font metrics
-  float letterSpacing = 0;
-  int maxLines = 0; // 0 = unlimited
-  bool underline = false;
-  bool strikethrough = false;
-};
-
-// Author-facing leaf node. addChild(Text) flattens this into a View (see
-// View::toView) — Text itself never appears in the retained tree.
-struct Text {
-  Dynamic<std::string> label = std::string{};
-  Style
-      style; // layout only — width/height/margin/position/etc, reused from View
-  float fontSize = 16.0f;
-  FontWeight fontWeight = FontWeight::Regular;
-  FontStyle fontStyle = FontStyle::Normal;
-  std::string fontFamily;
-  Dynamic<Color> color = Color{0, 0, 0};
-  TextAlign align = TextAlign::Start;
-  TextOverflow overflow = TextOverflow::Clip;
-  TextWrap wrap = TextWrap::Wrap;
-  float lineHeight = 0;
-  float letterSpacing = 0;
-  int maxLines = 0;
-  bool underline = false;
-  bool strikethrough = false;
-};
-
-// ---------------- Canvas: retained, immediate-mode-style 2D drawing
-// ----------------
-//
-// Canvas is deliberately modeled after the HTML5 <canvas> 2D context: the
-// app gets a CanvasContext and calls familiar methods (moveTo/lineTo/arc/
-// fill/stroke/fillText/drawImage/...) on it. Unlike HTML canvas, the app
-// never touches raw pixels directly except via getImageData/putImageData —
-// everything else is vector drawing, matching what Direct2D (Windows) and
-// Cairo (Linux) both do natively.
-//
-// CanvasContext's public methods are declared below. The platform backends
-// (CanvasContextImpl, in the LITEUI_IMPLEMENTATION section, one per
-// #if defined(_WIN32) branch) wrap either an ID2D1RenderTarget or the OpenGL ES
-// renderer directly rather than going through a virtual interface — consistent with
-// this file's "no vtable" design. Both backends implement the exact same
-// public method surface, so app code that only calls CanvasContext's public
-// API compiles unchanged on either platform.
-//
-// Known limitations:
-//  - Image decoding is PNG and JPEG only (liteui_image: libpng / libjpeg on
-//    Linux, WIC on Windows); CanvasImage just wraps decoded RGBA8 pixels.
-//    Other formats are up to the app.
-//  - getImageData and clearRect are fully supported on BOTH platforms.
-//    On Windows every canvas node renders on the GPU: its backing store is
-//    an ID2D1Bitmap1 render-target texture on the window's Direct3D 11
-//    device (Direct2D 1.1 drawing through that device). clearRect is a
-//    clipped, antialiased D2D1_PRIMITIVE_BLEND_COPY fill of transparent
-//    black, so it honours the current transform exactly like Cairo's
-//    CAIRO_OPERATOR_CLEAR. getImageData copies the requested region into a
-//    CPU-readable staging texture and maps it: that is a GPU->CPU readback
-//    (it flushes pending work), so avoid calling it many times per frame.
-//    putImageData and drawImage work on both platforms as before.
-//  - Linux Canvas rendering runs on the GPU: every canvas node is an
-//    OpenGL ES 3.0 texture (EGL context, MSAA when available) drawn with
-//    batched shaders, stencil-based fills/clips, and a shared glyph atlas
-//    for text. It is the only Linux Canvas backend. On it:
-//      * globalCompositeOperation supports all twelve operators (Multiply
-//        reads back the canvas drawn so far, so it costs one copy of the
-//        canvas per shape; the others are plain GPU blending).
-//      * strokeText strokes the true glyph outlines (the Windows backend
-//        approximates it with offset copies).
-//      * colour (emoji) glyphs keep their own colours in fillText when the
-//        fill is a solid colour; with a gradient fill they draw as
-//        silhouettes tinted by the gradient.
-//      * a lost GL context (EGL_CONTEXT_LOST) is recovered automatically:
-//        the context, programs and every canvas/text texture are rebuilt.
-//  - On Windows, Direct2D's primitive blend modes only cover SourceOver,
-//    Copy and Lighter (additive), so those three work and every other
-//    globalCompositeOperation falls back to SourceOver.
-//  - Radial gradients use the full two-circle model exactly on Linux (the GL
-//    shader); Direct2D only models a single circle plus a focal point, so
-//    the inner-radius stop is approximated there by rescaling stop
-//    offsets rather than drawn exactly.
-//  - Shadows are a simple flat-color, unblurred offset copy (no Gaussian
-//    blur).
-//  - On Windows, strokeText approximates a
-//    stroked glyph outline by drawing the fill text in the stroke color,
-//    nudged in a ring of directions — it is not a true outline of the
-//    glyph contours. (The GL backend does trace the real outlines.)
-//  - fillText/strokeText's maxWidth parameter is accepted for API
-//    familiarity but currently unused (no horizontal squeeze-to-fit).
-class CanvasContext;
-class CanvasTexture;
-
-// A simple RGBA8, straight- (non-premultiplied) alpha bitmap. The app is
-// responsible for populating `pixels` (e.g. from a decoded image file or
-// generated procedurally, or decoded with liteui_image::decodeFile /
-// decodeMemory).
-struct CanvasImage {
-  int width = 0, height = 0;
-  std::vector<uint8_t> pixels; // width*height*4 bytes, row-major, RGBA8
-
-  CanvasImage() = default;
-  CanvasImage(int w, int h)
-      : width(w), height(h),
-        pixels(static_cast<size_t>(std::max(0, w)) * std::max(0, h) * 4, 0) {}
-};
-
-// ---- Canvas damage (partial redraw) ---------------------------------------
-// An axis-aligned rectangle in a canvas's LOGICAL units: the same space
-// onPaint draws in, origin at the top-left of the canvas content box.
-struct DirtyRect {
-  float x = 0, y = 0, w = 0, h = 0;
-  bool empty() const { return !(w > 0.0f) || !(h > 0.0f); }
-  float right() const { return x + w; }
-  float bottom() const { return y + h; }
-  // A rectangle larger than any canvas: invalidating it repaints the whole
-  // canvas (it is clamped to the surface, and a box that covers the surface
-  // is drawn as a full repaint).
-  static constexpr DirtyRect everything() { return {0.0f, 0.0f, 1e9f, 1e9f}; }
-  // Smallest rectangle containing both; an empty operand is ignored.
-  DirtyRect united(const DirtyRect &o) const {
-    if (empty())
-      return o;
-    if (o.empty())
-      return *this;
-    const float x0 = std::min(x, o.x), y0 = std::min(y, o.y);
-    const float x1 = std::max(right(), o.right());
-    const float y1 = std::max(bottom(), o.bottom());
-    return {x0, y0, x1 - x0, y1 - y0};
-  }
-};
-
-// The damage an app reports for a Canvas (Canvas::damage). THREAD
-// SAFE: invalidate() may be called from any thread, e.g. a
-// worker that has just finished a tile. The UI thread drains the accumulated
-// damage on its next poll and repaints only that region.
-//
-//   auto damage = std::make_shared<CanvasDamage>();
-//   damage->setNotify([&ui] { ui.wake(); });   // optional; see below
-//   Canvas c; c.damage = damage;
-//   ...
-//   // worker thread, tile at (x, y, w, h) in canvas logical units finished:
-//   damage->invalidate(x, y, w, h);            // also wakes the UI loop
-//
-// setNotify's callback runs on the invalidating thread, after the lock is
-// released; LiteUI::wake() is the intended callback (it is the one call that
-// is safe off the UI thread). Without a notify callback the damage is picked
-// up at the next poll/repaint for any reason, so the app must wake the loop
-// itself. Damage from several calls between two polls is merged into ONE
-// bounding rectangle, so scattered tiles repaint the box around them.
-class CanvasDamage {
-public:
-  // Marks (x, y, w, h) stale. A rectangle with no area is ignored; one with a
-  // non-finite coordinate is treated as covering the whole canvas (a missed
-  // repaint is worse than an extra one). Negative sizes are normalised. To
-  // repaint everything, invalidate(DirtyRect::everything()).
-  void invalidate(float x, float y, float w, float h) {
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) ||
-        !std::isfinite(h)) {
-      invalidate(DirtyRect::everything());
-      return;
-    }
-    if (w < 0) {
-      x += w;
-      w = -w;
-    }
-    if (h < 0) {
-      y += h;
-      h = -h;
-    }
-    const DirtyRect r{x, y, w, h};
-    if (r.empty())
-      return;
-    std::function<void()> n;
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      rect_ = rect_.united(r);
-      any_ = true;
-      n = notify_;
-    }
-    if (n)
-      n();
-  }
-  void invalidate(const DirtyRect &r) { invalidate(r.x, r.y, r.w, r.h); }
-  // Called after every invalidation, on the invalidating thread. Set it before
-  // starting the threads that invalidate (it is locked, but a callback that
-  // captures a LiteUI must not outlive it: join the workers first).
-  void setNotify(std::function<void()> fn) {
-    std::lock_guard<std::mutex> lk(m_);
-    notify_ = std::move(fn);
-  }
-
-  struct Pending {
-    bool any = false; // something was reported since the last take()
-    DirtyRect rect;   // bounding box of the reported rectangles
-  };
-  // Library-internal: returns and clears the accumulated damage.
-  Pending take() {
-    std::lock_guard<std::mutex> lk(m_);
-    Pending p{any_, rect_};
-    any_ = false;
-    rect_ = DirtyRect{};
-    return p;
-  }
-
-private:
-  std::mutex m_;
-  bool any_ = false;
-  DirtyRect rect_;
-  std::function<void()> notify_;
-};
-
-// ---- Pixel formats (storage description only) ---------------------------
-// An image's storage format, its colour space and the format a display
-// backend wants are three separate properties; this enum covers only the
-// first. CanvasImage above is still always RGBA8_UNORM. The helpers are tiny
-// constexpr inline functions, so they add nothing to build time.
-enum class PixelFormat : uint8_t {
-  RGBA8_UNORM,  // 4 x uint8, sRGB-encoded colour, display-referred
-  RGBA16_UNORM, // 4 x uint16, sRGB-encoded colour, display-referred
-  RGBA16_FLOAT, // 4 x IEEE half, linear light (half the memory of FP32;
-                // ~3 decimal digits, max 65504)
-  RGBA32_FLOAT  // 4 x IEEE single, linear light (not clamped to 0..1)
-};
-
-// Bytes in one pixel; 0 for a value that isn't a valid PixelFormat.
-constexpr size_t bytesPerPixel(PixelFormat f) noexcept {
-  switch (f) {
-  case PixelFormat::RGBA8_UNORM:
-    return 4;
-  case PixelFormat::RGBA16_UNORM:
-  case PixelFormat::RGBA16_FLOAT:
-    return 8;
-  case PixelFormat::RGBA32_FLOAT:
-    return 16;
-  }
-  return 0;
-}
-
-// Smallest legal row size in bytes (width * bytesPerPixel), or nullopt if
-// the format is invalid or the product overflows size_t. A row may be
-// longer than this (padded stride) but never shorter.
-constexpr std::optional<size_t> minimumRowBytes(uint32_t width,
-                                                PixelFormat f) noexcept {
-  const size_t bpp = bytesPerPixel(f);
-  if (bpp == 0 || width > std::numeric_limits<size_t>::max() / bpp)
-    return std::nullopt;
-  return static_cast<size_t>(width) * bpp;
-}
-
-// Total buffer size for `height` rows. rowStride == 0 means tightly packed;
-// otherwise it must be >= minimumRowBytes. Returns nullopt for an invalid
-// format, a too-small stride, or any overflow. Zero width or height is
-// valid and gives 0 bytes (an empty image).
-constexpr std::optional<size_t> imageByteSize(uint32_t width, uint32_t height,
-                                              PixelFormat f,
-                                              size_t rowStride = 0) noexcept {
-  const auto minRow = minimumRowBytes(width, f);
-  if (!minRow)
-    return std::nullopt;
-  const size_t stride = rowStride ? rowStride : *minRow;
-  if (stride < *minRow)
-    return std::nullopt;
-  if (height != 0 && stride > std::numeric_limits<size_t>::max() / height)
-    return std::nullopt;
-  return stride * static_cast<size_t>(height);
-}
-
-// IEEE 754 binary16 <-> float. floatToHalf rounds to nearest-even, turns
-// values beyond 65504 into +-infinity, flushes nothing (subnormals are kept)
-// and keeps NaN as NaN. halfToFloat is exact.
-inline float halfToFloat(uint16_t h) noexcept {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-  uint32_t e = (h >> 10) & 0x1Fu;
-  uint32_t m = h & 0x3FFu;
-  uint32_t bits;
-  if (e == 0) {
-    if (m == 0)
-      bits = sign;
-    else // subnormal: normalise
-    {
-      int shift = 0;
-      while (!(m & 0x400u)) {
-        m <<= 1;
-        ++shift;
-      }
-      m &= 0x3FFu;
-      bits = sign | (static_cast<uint32_t>(113 - shift) << 23) | (m << 13);
-    }
-  } else if (e == 31)
-    bits = sign | 0x7F800000u | (m << 13);
-  else
-    bits = sign | ((e + 112u) << 23) | (m << 13);
-  float f;
-  std::memcpy(&f, &bits, sizeof f);
-  return f;
-}
-
-inline uint16_t floatToHalf(float f) noexcept {
-  uint32_t x;
-  std::memcpy(&x, &f, sizeof x);
-  const uint32_t sign = (x >> 16) & 0x8000u;
-  const uint32_t e = (x >> 23) & 0xFFu;
-  uint32_t m = x & 0x7FFFFFu;
-  if (e == 0xFFu) // inf / NaN
-    return static_cast<uint16_t>(sign | 0x7C00u |
-                                 (m ? (0x200u | (m >> 13)) : 0u));
-  const int exp = static_cast<int>(e) - 127 + 15;
-  if (exp >= 31) // overflow
-    return static_cast<uint16_t>(sign | 0x7C00u);
-  if (exp <= 0) // subnormal half, or zero
-  {
-    if (exp < -10)
-      return static_cast<uint16_t>(sign);
-    m |= 0x800000u;
-    const int shift = 14 - exp;
-    uint32_t half = m >> shift;
-    const uint32_t rem = m & ((1u << shift) - 1u);
-    const uint32_t mid = 1u << (shift - 1);
-    if (rem > mid || (rem == mid && (half & 1u)))
-      ++half;
-    return static_cast<uint16_t>(sign | half);
-  }
-  uint32_t half = (static_cast<uint32_t>(exp) << 10) | (m >> 13);
-  const uint32_t rem = m & 0x1FFFu;
-  if (rem > 0x1000u || (rem == 0x1000u && (half & 1u)))
-    ++half; // a carry into the exponent is correct (and may reach infinity)
-  return static_cast<uint16_t>(sign | half);
-}
-
-// Formats ImageBuffer can allocate and read/write: all of PixelFormat.
-constexpr bool isStorageSupported(PixelFormat f) noexcept {
-  return bytesPerPixel(f) != 0;
-}
-
-// Generic pixel storage for any supported PixelFormat, independent of the UI.
-// CanvasImage stays the RGBA8 type the canvas API uses; this is the
-// higher-precision sibling. Rows are `rowStride` bytes apart (>= one packed
-// row; padding is allowed). Bytes are std::byte because the contents are
-// uint8 or float depending on `format`; accessors go through memcpy, so no
-// alignment is assumed. Values are stored as given: no colour-space
-// conversion, no clamping of float data.
-struct ImageBuffer {
-  uint32_t width = 0, height = 0;
-  size_t rowStride = 0; // bytes between row starts
-  PixelFormat format = PixelFormat::RGBA8_UNORM;
-  std::vector<std::byte> pixels;
-
-  ImageBuffer() = default;
-  ImageBuffer(const ImageBuffer &) = default;
-  ImageBuffer &operator=(const ImageBuffer &) = default;
-  // A moved-from buffer is left empty (and valid), not half-described.
-  ImageBuffer(ImageBuffer &&o) noexcept
-      : width(o.width), height(o.height), rowStride(o.rowStride),
-        format(o.format), pixels(std::move(o.pixels)) {
-    o.reset();
-  }
-  ImageBuffer &operator=(ImageBuffer &&o) noexcept {
-    if (this != &o) {
-      width = o.width;
-      height = o.height;
-      rowStride = o.rowStride;
-      format = o.format;
-      pixels = std::move(o.pixels);
-      o.reset();
-    }
-    return *this;
-  }
-
-  // Allocates a zero-filled buffer. rowStride 0 = tightly packed. Returns
-  // nullopt for an unsupported format, a stride below one row, a size
-  // overflow, or allocation failure. Zero width/height gives an empty image.
-  static std::optional<ImageBuffer> create(uint32_t w, uint32_t h,
-                                           PixelFormat f, size_t stride = 0) {
-    if (!isStorageSupported(f))
-      return std::nullopt;
-    const auto total = imageByteSize(w, h, f, stride);
-    if (!total)
-      return std::nullopt;
-    ImageBuffer b;
-    try {
-      b.pixels.assign(*total, std::byte{0});
-    } catch (const std::exception &) {
-      return std::nullopt; // bad_alloc / length_error
-    }
-    b.width = w;
-    b.height = h;
-    b.format = f;
-    b.rowStride = stride ? stride : *minimumRowBytes(w, f);
-    return b;
-  }
-
-  bool empty() const { return width == 0 || height == 0; }
-  size_t byteSize() const { return pixels.size(); }
-
-  // True when the fields and the buffer agree: supported format, stride >=
-  // one row, pixels.size() == stride * height. An empty buffer is valid.
-  bool valid() const {
-    if (!isStorageSupported(format))
-      return false;
-    if (empty())
-      return pixels.empty();
-    const auto total = imageByteSize(width, height, format, rowStride);
-    return rowStride != 0 && total && *total == pixels.size();
-  }
-
-  // Start of row y, or nullptr if the buffer is invalid or y is out of range.
-  std::byte *row(uint32_t y) {
-    return (y < height && valid() && !empty())
-               ? pixels.data() + static_cast<size_t>(y) * rowStride
-               : nullptr;
-  }
-  const std::byte *row(uint32_t y) const {
-    return (y < height && valid() && !empty())
-               ? pixels.data() + static_cast<size_t>(y) * rowStride
-               : nullptr;
-  }
-
-  // Reads pixel (x, y) as four floats r,g,b,a exactly as stored: UNORM
-  // formats are divided by 255 / 65535 (a plain normalisation, NOT an sRGB
-  // decode), float formats are widened unchanged. False if out of range or
-  // the buffer is invalid.
-  bool getPixel(uint32_t x, uint32_t y, float out[4]) const {
-    const std::byte *r = (x < width) ? row(y) : nullptr;
-    if (!r)
-      return false;
-    const size_t bpp = bytesPerPixel(format);
-    const std::byte *p = r + static_cast<size_t>(x) * bpp;
-    switch (format) {
-    case PixelFormat::RGBA8_UNORM:
-      for (int i = 0; i < 4; ++i)
-        out[i] = static_cast<float>(static_cast<uint8_t>(p[i])) / 255.0f;
-      break;
-    case PixelFormat::RGBA16_UNORM: {
-      uint16_t v[4];
-      std::memcpy(v, p, sizeof v);
-      for (int i = 0; i < 4; ++i)
-        out[i] = static_cast<float>(v[i]) / 65535.0f;
-      break;
-    }
-    case PixelFormat::RGBA16_FLOAT: {
-      uint16_t v[4];
-      std::memcpy(v, p, sizeof v);
-      for (int i = 0; i < 4; ++i)
-        out[i] = halfToFloat(v[i]);
-      break;
-    }
-    case PixelFormat::RGBA32_FLOAT:
-      std::memcpy(out, p, 4 * sizeof(float));
-      break;
-    }
-    return true;
-  }
-
-  // Writes pixel (x, y) from four floats. RGBA32F stores the values
-  // untouched (HDR values > 1, negatives, NaN and inf are preserved).
-  // RGBA16F rounds to half precision (beyond +-65504 becomes +-inf; NaN is
-  // kept). The UNORM formats clamp to 0..1, round to nearest, and map NaN
-  // to 0. False if out of range or the buffer is invalid.
-  bool setPixel(uint32_t x, uint32_t y, const float in[4]) {
-    std::byte *r = (x < width) ? row(y) : nullptr;
-    if (!r)
-      return false;
-    std::byte *p = r + static_cast<size_t>(x) * bytesPerPixel(format);
-    switch (format) {
-    case PixelFormat::RGBA8_UNORM:
-      for (int i = 0; i < 4; ++i) {
-        float v = in[i];
-        v = (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
-        p[i] = static_cast<std::byte>(static_cast<uint8_t>(v * 255.0f + 0.5f));
-      }
-      break;
-    case PixelFormat::RGBA16_UNORM: {
-      uint16_t v16[4];
-      for (int i = 0; i < 4; ++i) {
-        float v = in[i];
-        v = (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
-        v16[i] = static_cast<uint16_t>(v * 65535.0f + 0.5f);
-      }
-      std::memcpy(p, v16, sizeof v16);
-      break;
-    }
-    case PixelFormat::RGBA16_FLOAT: {
-      uint16_t v16[4];
-      for (int i = 0; i < 4; ++i)
-        v16[i] = floatToHalf(in[i]);
-      std::memcpy(p, v16, sizeof v16);
-      break;
-    }
-    case PixelFormat::RGBA32_FLOAT:
-      std::memcpy(p, in, 4 * sizeof(float));
-      break;
-    }
-    return true;
-  }
-
-private:
-  void reset() noexcept {
-    width = height = 0;
-    rowStride = 0;
-    pixels.clear();
-  }
-};
-
-// How a scene-linear image (RGBA32_FLOAT) is turned into 8-bit display
-// pixels. Only the output transform lives here; storage and colour space
-// are separate properties (see PixelFormat / ImageBuffer).
-enum class ClampMode : uint8_t {
-  PerChannel, // clip each of r,g,b to 0..1 (simple; very bright colours go
-              // toward a primary or white)
-  PreserveHue // if the brightest channel exceeds 1, scale r,g,b together so
-              // it lands on 1 (keeps the r:g:b ratio); negatives still clip
-};
-
-// Display transform used by liteui_image::makeDisplayImage and by
-// Image::displaySettings. Today: exposure in stops, a clamp mode, and a
-// fixed sRGB output encoding. Applies to RGBA32_FLOAT sources only; RGBA8
-// images are already display-referred and pass through unchanged, so
-// ordinary UI assets keep their expected appearance.
-//
-// Room for later (deliberately not implemented yet, so this struct can grow
-// without changing makeDisplayImage's signature):
-//  - tone-mapping curves (filmic / Reinhard / ACES-style) ahead of the clamp
-//  - other output colour spaces (Display P3, Rec.2020, gamma 2.2/2.4) and a
-//    working-space -> display-space 3x3 matrix; ICC profiles
-//  - highlight roll-off / soft clip and a configurable white point
-//  - an RGBA16_FLOAT / RGBA32_FLOAT output option to upload float textures
-//    directly once a backend supports them (no 8-bit quantisation)
-//  - dithering before 8-bit quantisation to hide banding in gradients
-//  - black point, contrast and saturation (develop-style adjustments belong
-//    in the separate RAW/photo module, not here)
-struct DisplaySettings {
-  float exposureEv = 0.0f; // stops: linear rgb *= 2^exposureEv (non-finite ->
-                           // 0, limited to +-32)
-  ClampMode clamp = ClampMode::PerChannel;
-
-  bool operator==(const DisplaySettings &) const = default;
-};
-
-// How a decoded image's aspect ratio is reconciled with the box it's
-// drawn into — same semantics as CSS object-fit.
-enum class ObjectFit { Fill, Contain, Cover, None, ScaleDown };
-
-// A single filter entry — Windows-style pattern syntax on both platforms
-// ("*.png;*.jpg"), so one filter list works unmodified either way.
-struct FileFilter {
-  std::string name;
-  std::string pattern; // ';'-separated globs, e.g. "*.png;*.jpg"
-};
-
-// Blocks until the user picks a file or cancels. Returns the chosen path,
-// or std::nullopt on cancel/failure. Safe to call from an onClick handler —
-// it's a modal, synchronous call on both platforms, matching how
-// IFileOpenDialog::Show() already blocks.
-std::optional<std::string>
-openFilePicker(const std::string &title = "Open File",
-               const std::vector<FileFilter> &filters = {});
-
-// Like openFilePicker, but the user may select several files (Ctrl / Shift).
-// Returns the chosen paths, or an empty vector on cancel/failure.
-std::vector<std::string>
-openFilesPicker(const std::string &title = "Open Files",
-                const std::vector<FileFilter> &filters = {});
-
-// Blocks until the user picks a save location or cancels. `defaultName` is
-// the pre-filled filename (e.g. "export.png"); `defaultExt` (no leading
-// dot, e.g. "png") gets appended if the user's typed name doesn't already
-// end in a known extension from `filters`. Returns the chosen path, or
-// std::nullopt on cancel/failure.
-std::optional<std::string>
-saveFilePicker(const std::string &title = "Save File",
-               const std::string &defaultName = "",
-               const std::vector<FileFilter> &filters = {},
-               const std::string &defaultExt = "");
-
-// Blocks until the user picks a folder or cancels. Unlike files, folders
-// have no natural "open" vs "save" distinction — saveFolderPicker exists
-// purely to offer a different default title/button framing (e.g. "Select
-// Folder" for a save-destination use case). Returns the chosen path, or
-// std::nullopt on cancel/failure.
-std::optional<std::string>
-openFolderPicker(const std::string &title = "Open Folder");
-
-std::optional<std::string>
-saveFolderPicker(const std::string &title = "Select Folder");
-
-// ---------------- Clipboard / image decoding (implemented in the
-// LITEUI_IMPLEMENTATION section) ----------------
-namespace liteui_clipboard {
-std::string toLF(const std::string &in);
-std::string toCRLF(const std::string &in);
-bool setText(const std::string &utf8);
-std::optional<std::string> getText();
-void setTextWithFallback(const std::string &s);
-std::string getTextWithFallback();
-
-// Linux/Wayland: text uses the window's own wl_data_device whenever it can
-// (reads: window focused; writes: focused and an input event in the last few
-// seconds), and wl-copy / wl-paste / xclip / xsel otherwise. Native text is
-// offered as text/plain;charset=utf-8, text/plain, UTF8_STRING, STRING and
-// TEXT, all UTF-8. Reads accept those plus Latin-1 STRING (converted).
-//
-// A natively copied selection is served by this process, so it would vanish
-// when the app exits. By default, if the window still owns the clipboard when
-// it is torn down, the content is handed to wl-copy / xclip (when installed)
-// so it survives, as tool-made copies always did. This is best-effort: it
-// can lose a race if another app took the clipboard in the final moments.
-// setPersistOnExit(false) turns it off; it has no effect on Windows, where
-// the clipboard already outlives the process.
-void setPersistOnExit(bool enable);
-
-// ---- Image clipboard ----------------------------------------------------
-// setImage / getImage / hasImage talk to the OS clipboard only. For the
-// in-process fallback the text API has, use the *WithFallback functions below.
-//
-// Linux:   images travel as "image/png". On Wayland the window's own
-//          wl_data_device is used when it can be: reads need keyboard focus
-//          (the compositor only sends clipboard events to the focused client),
-//          writes need focus and an input event (key press, button press, touch
-//          or focus gain) in the last few seconds, because set_selection is
-//          silently ignored without one. Otherwise, or if the compositor has
-//          no data device, it falls back to wl-copy/wl-paste or xclip.
-//          Call these from the UI thread.
-// Windows: setImage writes the registered "PNG" format AND CF_DIBV5 (alpha
-//          masks, bottom-up, straight alpha); Windows also synthesizes CF_DIB
-//          and CF_BITMAP from it. getImage tries "PNG", then CF_DIBV5, then
-//          CF_DIB (24- and 32-bit only; see parseDib for the alpha rules).
-//
-// imageSupported(): can this platform/tool combination carry an image at
-//   all? False on Linux when only xsel is installed (it is text-only) or no
-//   clipboard tool is usable; always true on Windows. Use it to tell
-//   "unsupported" apart from "the clipboard holds no image".
-// hasImage():  true if the clipboard currently offers an image (Linux: a PNG;
-//   Windows: PNG, CF_DIBV5 or CF_DIB). It only checks what is OFFERED, so
-//   getImage can still fail on data it cannot decode. On Linux this spawns a
-//   helper process, so call it on demand, not every frame.
-// setImage():  replaces the clipboard contents with the image (text is
-//   dropped). `image` is RGBA8, straight alpha, so no colour conversion
-//   happens. Returns false for an empty/malformed image, an encode failure,
-//   no image support, or a backend that failed.
-// getImage():  nullopt if there is no image, it can't be decoded, or the
-//   clipboard can't be read. 16-bit PNGs are narrowed to 8-bit.
-bool imageSupported();
-bool hasImage();
-bool setImage(const CanvasImage &image);
-std::optional<CanvasImage> getImage();
-
-// ---- Image clipboard with an in-process fallback (mirrors the text pair) ---
-// Same rules as setTextWithFallback / getTextWithFallback:
-//
-// setImageWithFallback(): always stores a copy in the in-process fallback,
-//   then tries the OS clipboard. Returns whether the OS accepted it (the copy
-//   is kept either way, so a false here still lets this process paste it
-//   back). Like any real clipboard the most recent copy wins: this drops the
-//   text fallback, and setTextWithFallback drops the image fallback. False,
-//   with nothing stored, for an empty/malformed image.
-// getImageWithFallback() / hasImageWithFallback(): if the OS clipboard can be
-//   asked, its answer is final, even "no image", so a stale in-process copy
-//   never shadows something the user copied elsewhere. The fallback is used
-//   only when the OS cannot be asked at all: no image mechanism (no tool, or
-//   only text-only xsel), or the clipboard is unreachable (Windows clipboard
-//   locked by another process; a Linux tool that would not start).
-// clearImageFallback(): frees the stored copy. It can be as large as the image
-//   (width*height*4 bytes) and otherwise lives until the next copy.
-bool setImageWithFallback(const CanvasImage &image);
-bool hasImageWithFallback();
-std::optional<CanvasImage> getImageWithFallback();
-void clearImageFallback();
-} // namespace liteui_clipboard
-
-// Text helper documented for authors of hand-built Canvas widgets: returns the
-// byte index in `text` whose caret position is closest to `clickX` (measured
-// from the text's own left edge).
-namespace liteui_text {
-size_t caretIndexForX(const std::string &text, const TextStyle &style,
-                      float fontSize, FontWeight fontWeight,
-                      FontStyle fontStyleVal, float clickX);
-} // namespace liteui_text
-
-namespace liteui_image {
-// 8-bit RGBA convenience wrappers over decodeFileInto / decodeMemoryInto
-// (declared further down, with the rules they share): same content-based
-// format detection and PNG validation, decoded straight into the CanvasImage
-// (no intermediate copy), with a 16-bit PNG narrowed to the nearest byte while
-// it is read (DecodeOptions::to8bit). New code that cares about precision, or
-// wants the image's own format, should call decodeFileBuffer directly.
-std::optional<CanvasImage> decodeMemory(const uint8_t *data, size_t size,
-                                        std::string *errorOut = nullptr);
-std::optional<CanvasImage> decodeFile(const std::string &path,
-                                      std::string *errorOut = nullptr);
-
-// ---- Pixel conversion between ImageBuffer formats ----------------------
-// Colour conventions: the UNORM formats (RGBA8, RGBA16) hold sRGB-encoded,
-// display-referred colour; the float formats (RGBA16F, RGBA32F) hold
-// LINEAR-light colour (the working formats, not clamped to 0..1). Alpha is
-// straight (not premultiplied) everywhere and is never colour-transformed:
-// it is only scaled or quantised.
-//
-// IEC 61966-2-1 sRGB transfer functions. Not clamped; negative inputs are
-// mirrored about 0 (f(-x) = -f(x)); NaN in gives NaN out.
-float srgbToLinear(float encoded);
-float linearToSrgb(float linear);
-
-// Converts `src` into the format named by dst.format, replacing dst's
-// contents with a tightly packed image of src's size. Returns false and
-// leaves dst untouched if src is invalid, either format is unsupported, or
-// allocation fails.
-//   same format        : plain copy (padding dropped)
-//   UNORM <-> UNORM    : the encoded values are rescaled (8->16 is x257,
-//                        16->8 rounds); no transfer function is involved
-//   anything else      : through linear float. UNORM sources are sRGB-
-//                        decoded; UNORM destinations get NaN -> 0, a clamp
-//                        to 0..1 (+-inf clamp), sRGB encoding and rounding.
-//                        Float destinations keep the values (RGBA16F rounds
-//                        to half precision and overflows to inf past 65504).
-// Converting an image into itself is a no-op (it already has that format).
-bool convertImage(const ImageBuffer &source, ImageBuffer &destination);
-
-// Display-ready RGBA8 copy of `source` as a CanvasImage: RGBA8 buffers are
-// copied as-is (padding dropped); RGBA32F buffers are treated as linear
-// light and sRGB-encoded with clamping (no tone mapping). nullopt if the
-// buffer is invalid/unsupported or too large for CanvasImage's int sizes.
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &source);
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &source,
-                                         const DisplaySettings &settings);
-
-// Display adapter: an RGBA8 image ready for the existing paint path.
-//  - RGBA32_FLOAT (linear light): rgb *= 2^exposureEv, then the clamp mode
-//    (NaN -> 0, negatives -> 0, +inf is a very bright value), sRGB-encode,
-//    round to 8 bits. Alpha is only clamped/quantised, never exposed.
-//  - RGBA8_UNORM: already display-referred, copied unchanged (padding
-//    dropped) whatever the settings; convert to RGBA32_FLOAT first with
-//    convertImage if you want to apply exposure to an 8-bit image.
-// nullopt if `source` is invalid or its format unsupported.
-std::optional<ImageBuffer>
-makeDisplayImage(const ImageBuffer &source,
-                 const DisplaySettings &settings = {});
-// Rows are processed in small chunks (no full-size float copy), so an
-// RGBA16_FLOAT photo is displayed without ever doubling its memory.
-// RGBA16_UNORM is display-referred like RGBA8 and is just rescaled to 8 bits.
-
-// A rectangle of pixels in an image.
-struct ImageRect {
-  uint32_t x = 0, y = 0, width = 0, height = 0;
-};
-
-// Same as makeDisplayImage but only for `region` of the source, producing
-// an RGBA8 image of the region's size. This is the building block for
-// tiled / viewport-only rendering of large photos: the result is bit-for-
-// bit what the matching crop of the full display image would be. nullopt
-// if the region does not lie inside the source.
-std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &source,
-                                            const DisplaySettings &settings,
-                                            const ImageRect &region);
-
-// Reduced-resolution copy for fast previews (e.g. while a slider moves):
-// each output pixel is the box average of up to factor x factor source
-// pixels, computed in linear light and weighted by alpha so transparent
-// pixels don't darken edges (a block of fully transparent pixels gets rgb
-// 0). Output is ceil(w/factor) x ceil(h/factor) in the SAME format as the
-// source. factor 1 copies; factor 0 or an invalid source gives nullopt.
-std::optional<ImageBuffer> downscaleImage(const ImageBuffer &source,
-                                          uint32_t factor);
-
-// ---- Image files <-> ImageBuffer, 8- and 16-bit ---------------------------
-// decodeFile / decodeMemory above always give an 8-bit CanvasImage (a 16-bit
-// PNG is narrowed to 8 bits); they are wrappers over the functions below,
-// which keep the file's own precision and speak ImageBuffer:
-//
-//   JPEG, and PNG of 8 bits per channel or fewer  ->  RGBA8_UNORM
-//   PNG of 16 bits per channel                    ->  RGBA16_UNORM
-//
-// Both are sRGB-encoded, display-referred, straight (non-premultiplied)
-// alpha, tightly packed, exactly as the PixelFormat comments describe.
-// Values arrive as stored in the file: gray becomes RGB, a missing alpha
-// becomes opaque, a PNG tRNS chunk becomes alpha, palettes and 1/2/4-bit
-// samples are expanded. No gamma / ICC / EXIF-orientation handling is
-// applied. The RGB of a pixel whose alpha is 0 is not specified: libpng keeps
-// the colour the file stored there, WIC returns black for a gray PNG (8 bits
-// or fewer) with a tRNS colour key. To work in the float formats, convert
-// afterwards with convertImage (a 16-bit PNG then survives losslessly as
-// RGBA32_FLOAT).
-//
-// The format is recognised from the file's content, never its extension.
-// Every function returns nullopt / false and fills *errorOut on failure.
-
-enum class ImageFileFormat : uint8_t { Unknown, Png, Jpeg };
-
-// What a file says about itself, read from its header only (no pixel data
-// is decoded, so this is cheap even for a huge picture).
-struct ImageInfo {
-  ImageFileFormat format = ImageFileFormat::Unknown;
-  uint32_t width = 0, height = 0;
-  int bitDepth =
-      8; // bits per channel in the file: PNG 1/2/4/8/16, JPEG 8 (rarely 12)
-  bool hasAlpha = false;  // an alpha channel, or a PNG tRNS chunk
-  bool truncated = false; // PNG only: the file ends before its IEND chunk
-                          // (decoding such a file is refused on every platform)
-
-  // The format decodeFileBuffer / decodeMemoryBuffer return for this file.
-  PixelFormat bufferFormat() const {
-    return bitDepth == 16 ? PixelFormat::RGBA16_UNORM
-                          : PixelFormat::RGBA8_UNORM;
-  }
-};
-
-// Reads the header of a PNG or JPEG: size, bit depth, alpha, and (PNG) whether
-// the file is complete. nullopt if it is neither format or the header is
-// damaged.
-std::optional<ImageInfo> probeFile(const std::string &path,
-                                   std::string *errorOut = nullptr);
-std::optional<ImageInfo> probeMemory(const uint8_t *data, size_t size,
-                                     std::string *errorOut = nullptr);
-
-// Decodes a PNG or JPEG into an ImageBuffer in the file's own depth (see
-// above): bufferFormat() of probeFile(path).
-//
-// A PNG is checked before it is decoded, identically on every platform: a file
-// that is cut off before its IEND chunk ("PNG is truncated"), has a chunk whose
-// CRC does not match ("PNG is corrupt (chunk CRC mismatch)", for any chunk,
-// ancillary ones included) or has no IDAT chunk ("PNG has no image data") is
-// refused. libpng would catch most of this itself, but WIC decodes such files
-// "successfully" with blank rows, so the check is done up front for both.
-// The CRC pass reads the whole file once (a few hundred MB/s).
-//
-// Unusual JPEGs depend on the platform codec: libjpeg (Linux) refuses
-// CMYK/YCCK and 12-bit files, WIC (Windows) may decode them.
-//
-// DecodeOptions::to8bit asks for at most 8 bits per channel: a 16-bit PNG then
-// comes back as RGBA8_UNORM, each sample narrowed to the nearest byte,
-// (v + 128) / 257 (the rule convertImage uses). Everything else is unaffected.
-// On Linux libpng narrows while it reads, so the 16-bit picture is never held
-// in memory; on Windows the picture is decoded at 16 bits and narrowed right
-// after. Use it when the 16 bits would be thrown away anyway (thumbnails, an
-// 8-bit canvas).
-struct DecodeOptions {
-  bool to8bit = false;
-};
-std::optional<ImageBuffer> decodeFileBuffer(const std::string &path,
-                                            std::string *errorOut = nullptr,
-                                            const DecodeOptions &options = {});
-std::optional<ImageBuffer> decodeMemoryBuffer(const uint8_t *data, size_t size,
-                                              std::string *errorOut = nullptr,
-                                              const DecodeOptions &options = {});
-
-// Decodes into memory the CALLER owns, so a picture is never held twice (a
-// decodeFileBuffer result copied into a CanvasImage or another container
-// briefly needs double the memory). `alloc(width, height, format)` is called
-// exactly once, after the file has been probed and (for a PNG) validated, and
-// before any pixel is written; it must return a pointer to
-// width * height * bytesPerPixel(format) writable bytes, tightly packed (no row
-// padding), in the machine's byte order for 16-bit samples, or nullptr (out of
-// memory, unwanted format): the decode then fails with "out of memory". The
-// memory has to stay valid until the call returns; it is not touched after
-// that. `format` is RGBA8_UNORM, or RGBA16_UNORM for a 16-bit PNG when
-// options.to8bit is false. If the decode fails after alloc was called, the
-// memory is left half written. alloc is not called for a file that is refused
-// up front (truncated, bad CRC, unknown format).
-using ImageAllocFn =
-    std::function<std::byte *(uint32_t width, uint32_t height, PixelFormat format)>;
-bool decodeFileInto(const std::string &path, const ImageAllocFn &alloc,
-                    std::string *errorOut = nullptr,
-                    const DecodeOptions &options = {});
-bool decodeMemoryInto(const uint8_t *data, size_t size,
-                      const ImageAllocFn &alloc, std::string *errorOut = nullptr,
-                      const DecodeOptions &options = {});
-
-// CRC-32 as PNG and zlib use it (polynomial 0xEDB88320), e.g. for a chunk you
-// build yourself. `crc` is the value so far, 0 to start, like zlib's crc32():
-// the CRC of a buffer given in pieces is
-// crc32(b, nb, crc32(a, na)) == crc32 of a followed by b. The check value is
-// crc32("123456789") == 0xCBF43926. Defined here, inline, so it needs no
-// LITEUI_IMPLEMENTATION and no platform library.
-inline uint32_t crc32(const uint8_t *p, size_t n, uint32_t crc = 0) {
-  struct Table {
-    uint32_t v[256];
-    Table() {
-      for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k)
-          c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        v[i] = c;
-      }
-    }
-  };
-  static const Table table;
-  crc = ~crc;
-  for (size_t i = 0; i < n; ++i)
-    crc = table.v[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-  return ~crc;
-}
-
-struct PngEncodeOptions {
-  // zlib level 0..9 (libpng). Default 3: on a 24-megapixel 16-bit photo,
-  // level 6 took ~6x longer than level 3 (31 s vs 5 s) for a file only ~1.4%
-  // smaller. Raise it for archival output. The Windows (WIC) encoder has no
-  // such knob and ignores it.
-  int compression = 3;
-  // An image whose alpha is everywhere fully opaque is written as RGB
-  // (smaller file, and what a JPEG converted to PNG should look like). Turn
-  // off to always write RGBA.
-  bool dropOpaqueAlpha = true;
-};
-
-// Encodes `image` as a PNG. RGBA8_UNORM gives an 8-bit PNG, RGBA16_UNORM a
-// 16-bit one; the float formats are refused (convert them to a UNORM format
-// first, with convertImage). The Memory form replaces `out`; the file form
-// writes to "<path>.tmp" and renames it over `path`, so a failed write never
-// leaves a half-written file behind.
-bool encodePngMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                     std::string *errorOut = nullptr,
-                     const PngEncodeOptions &options = {});
-bool encodePng(const std::string &path, const ImageBuffer &image,
-               std::string *errorOut = nullptr,
-               const PngEncodeOptions &options = {});
-
-// Largest width or height a JPEG can hold (the format stores each side in 16
-// bits; 65535 is the hard limit, this keeps clear of the encoders' edge cases).
-// PNG has no such limit.
-inline constexpr uint32_t kJpegMaxSide = 65500;
-inline bool jpegSizeOk(uint32_t width, uint32_t height) {
-  return width >= 1 && height >= 1 && width <= kJpegMaxSide &&
-         height <= kJpegMaxSide;
-}
-
-// JPEG has no alpha channel. What to do with the image's alpha:
-enum class JpegAlpha : uint8_t {
-  // Composite over white: c' = (c*a + 255*(255-a) + 127) / 255. Fully opaque
-  // pixels are copied exactly. The default, because it gives the same bytes on
-  // every platform (the RGB under a transparent pixel is not specified, see
-  // above) and is what a flattened picture should look like.
-  FlattenOverWhite,
-  // Write the stored RGB as it is and ignore alpha.
-  Discard
-};
-
-// Chroma subsampling of the encoded JPEG.
-enum class JpegChroma : uint8_t {
-  Auto, // 4:4:4 (no subsampling) at quality >= 90, to keep coloured edges
-        // crisp; else 4:2:0
-  S420, // 4:2:0: the smallest files
-  S444  // 4:4:4
-};
-
-struct JpegEncodeOptions {
-  int quality = 90; // 1..100; values outside are clamped
-  JpegAlpha alpha = JpegAlpha::FlattenOverWhite;
-  JpegChroma chroma = JpegChroma::Auto;
-};
-
-// Encodes `image` as a baseline JPEG. JPEG is 8-bit only: RGBA8_UNORM is
-// accepted, anything else is refused (convert first), as is a side over
-// kJpegMaxSide ("JPEG can't hold a picture this size"). Same Memory / file
-// split as encodePng; the Memory form is what you want when splicing EXIF /
-// ICC into the bytes. The int overloads use the default options at that
-// quality. Windows (WIC) asks for the chroma setting as a property of its
-// encoder, which it may not honour for every combination.
-bool encodeJpegMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                      const JpegEncodeOptions &options,
-                      std::string *errorOut = nullptr);
-bool encodeJpegMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                      int quality = 90, std::string *errorOut = nullptr);
-bool encodeJpeg(const std::string &path, const ImageBuffer &image,
-                const JpegEncodeOptions &options,
-                std::string *errorOut = nullptr);
-bool encodeJpeg(const std::string &path, const ImageBuffer &image,
-                int quality = 90, std::string *errorOut = nullptr);
-} // namespace liteui_image
-
-struct CanvasGradientStop {
-  float offset; // 0..1
-  Color color;
-};
-
-// A linear or radial gradient paint, built via the static factories and
-// addColorStop(). Passed to CanvasContext::setFillGradient/
-// setStrokeGradient (copied by value, so it's safe to build one on the
-// stack and hand it straight to the setter).
-struct CanvasGradient {
-  enum class Kind { Linear, Radial } kind = Kind::Linear;
-  float x0 = 0, y0 = 0, x1 = 0, y1 = 0; // Linear: the two endpoints.
-                                        // Radial: (x0,y0) inner circle
-                                        // center, (x1,y1) outer circle
-                                        // center.
-  float r0 = 0, r1 = 0; // Radial only: inner/outer circle radii.
-  std::vector<CanvasGradientStop> stops;
-
-  static CanvasGradient linear(float x0, float y0, float x1, float y1) {
-    CanvasGradient g;
-    g.kind = Kind::Linear;
-    g.x0 = x0;
-    g.y0 = y0;
-    g.x1 = x1;
-    g.y1 = y1;
-    return g;
-  }
-  static CanvasGradient radial(float x0, float y0, float r0, float x1, float y1,
-                               float r1) {
-    CanvasGradient g;
-    g.kind = Kind::Radial;
-    g.x0 = x0;
-    g.y0 = y0;
-    g.r0 = r0;
-    g.x1 = x1;
-    g.y1 = y1;
-    g.r1 = r1;
-    return g;
-  }
-  void addColorStop(float offset, Color color) {
-    stops.push_back({offset, color});
-  }
-};
-
-enum class LineCap { Butt, Round, Square };
-enum class LineJoin { Miter, Round, Bevel };
-enum class TextBaseline { Top, Middle, Alphabetic, Bottom };
-enum class FillRule { NonZero, EvenOdd };
-
-// Subset of HTML canvas's globalCompositeOperation. Fully honored on
-// Linux (maps 1:1 onto cairo_operator_t); on Windows only SourceOver and
-// Copy are distinguished (see the file-level Canvas limitations note).
-enum class CompositeOp {
-  SourceOver,
-  SourceIn,
-  SourceOut,
-  SourceAtop,
-  DestinationOver,
-  DestinationIn,
-  DestinationOut,
-  DestinationAtop,
-  Lighter,
-  Copy,
-  Xor,
-  Multiply,
-  Screen
-};
-
-// How drawImage() samples the source image.
-//   Smooth  - smooth filtering (the historical behaviour, and the default):
-//             bilinear, and where the image is drawn SMALLER than 1 device
-//             pixel per source pixel a better downscale filter (mipmaps on GL,
-//             high-quality cubic on Direct2D, Cairo's GOOD filter) so heavy
-//             reductions average instead of aliasing.
-//   Nearest - nearest neighbour: every output pixel is exactly one source
-//             pixel, so magnified pixels stay crisp blocks.
-//   Auto    - Nearest while the image is drawn at >= 1 device pixel per source
-//             pixel (zoomed in), Smooth below that (zoomed out). Decided per
-//             drawImage() call from the current transform, the destination/
-//             source rectangle ratio and the device pixel ratio.
-// Apps that pre-downscale an image themselves (e.g. downscaleImage() for a
-// slider preview) should set Smooth explicitly, otherwise Auto sees the
-// already-reduced image drawn magnified and picks Nearest.
-// Saved and restored by save()/restore(). putImageData() is unaffected: it
-// always blits 1:1.
-enum class ImageSampling { Smooth, Nearest, Auto };
-
-namespace liteui_canvas_sampling {
-// Auto picks Nearest from this many device pixels per source pixel upwards;
-// below it, smooth draws are "minified" and use the downscale filter.
-inline constexpr float kAutoNearestMinScale = 1.0f;
-
-// The concrete filter a backend applies to one drawImage().
-//   Linear  - plain bilinear (magnified or ~1:1 smooth draws)
-//   Nearest - nearest neighbour
-//   Mipmap  - minified smooth draw: use the backend's downscale filter
-enum class ImageFilter { Linear, Nearest, Mipmap };
-
-// True when the image should be sampled nearest-neighbour.
-//   a,b,c,d : linear part of the transform that maps user space to device
-//             space (x' = a*x + c*y, y' = b*x + d*y). Column (a,b) is where
-//             the user x axis goes, (c,d) where the y axis goes.
-//   rx,ry   : destination size / source size of the drawImage rectangle.
-//   dpr     : device pixels per unit that is NOT already inside a..d. The GL
-//             backend's matrix already contains the device scale, so it
-//             passes 1; the Direct2D and Cairo transforms exclude it, so they
-//             pass devicePixelRatio().
-// Auto uses the SMALLER axis scale: an image squeezed on one axis aliases
-// even if it is stretched on the other. Degenerate or non-finite scales fall
-// back to Smooth.
-inline bool useNearest(ImageSampling mode, float a, float b, float c, float d,
-                       float rx, float ry, float dpr = 1.0f) {
-  if (mode == ImageSampling::Nearest)
-    return true;
-  if (mode == ImageSampling::Smooth)
-    return false;
-  const float sx = std::hypot(a, b) * std::fabs(rx) * dpr;
-  const float sy = std::hypot(c, d) * std::fabs(ry) * dpr;
-  if (!std::isfinite(sx) || !std::isfinite(sy) || !(sx > 0.0f) || !(sy > 0.0f))
-    return false;
-  // The tolerance absorbs float noise: 0.8 * 1.25 must count as 1.
-  return std::min(sx, sy) >= kAutoNearestMinScale - 1e-3f;
-}
-
-// useNearest() plus the minified case. Same inputs and conventions; Smooth and
-// Auto draws whose smaller axis scale is below kAutoNearestMinScale are
-// Mipmap, everything else smooth is Linear. Degenerate scales are Linear.
-inline ImageFilter pickFilter(ImageSampling mode, float a, float b, float c,
-                              float d, float rx, float ry, float dpr = 1.0f) {
-  if (useNearest(mode, a, b, c, d, rx, ry, dpr))
-    return ImageFilter::Nearest;
-  const float sx = std::hypot(a, b) * std::fabs(rx) * dpr;
-  const float sy = std::hypot(c, d) * std::fabs(ry) * dpr;
-  if (!std::isfinite(sx) || !std::isfinite(sy) || !(sx > 0.0f) || !(sy > 0.0f))
-    return ImageFilter::Linear;
-  return std::min(sx, sy) < kAutoNearestMinScale - 1e-3f ? ImageFilter::Mipmap
-                                                         : ImageFilter::Linear;
-}
-} // namespace liteui_canvas_sampling
-
-// Pure helpers behind retained-canvas partial redraw: no GPU, no platform
-// headers, so the rounding rules can be unit-tested on their own.
-namespace liteui_canvas_damage {
-// Half-open pixel rectangle [x0,x1) x [y0,y1) in DEVICE pixels of the canvas
-// backing store (y grows downward, row 0 = top of the canvas).
-struct DeviceRect {
-  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-  int width() const { return x1 - x0; }
-  int height() const { return y1 - y0; }
-  bool empty() const { return x1 <= x0 || y1 <= y0; }
-  bool operator==(const DeviceRect &) const = default;
-};
-
-// Rounds a logical rectangle OUTWARD to whole device pixels (so a fractionally
-// covered pixel is repainted, never left stale) and clamps it to the
-// pw x ph backing store. A tiny epsilon absorbs float noise so an exact pixel
-// boundary doesn't grow by a whole pixel.
-inline DeviceRect toDevice(const DirtyRect &r, float scale, int pw,
-                           int ph) noexcept {
-  constexpr float kEps = 1e-3f;
-  DeviceRect d;
-  if (r.empty() || !(scale > 0.0f) || pw <= 0 || ph <= 0)
-    return d;
-  auto clampI = [](double v, int lo, int hi) {
-    return static_cast<int>(std::min<double>(std::max<double>(v, lo), hi));
-  };
-  d.x0 = clampI(std::floor(static_cast<double>(r.x) * scale + kEps), 0, pw);
-  d.y0 = clampI(std::floor(static_cast<double>(r.y) * scale + kEps), 0, ph);
-  d.x1 = clampI(std::ceil(static_cast<double>(r.right()) * scale - kEps), 0, pw);
-  d.y1 = clampI(std::ceil(static_cast<double>(r.bottom()) * scale - kEps), 0, ph);
-  return d;
-}
-
-// What one canvas redraw has to do.
-struct Plan {
-  bool nothing = false;  // damage lies entirely off-canvas: skip onPaint
-  bool full = true;      // repaint the whole surface (clear everything)
-  DeviceRect dev;        // region to clear + repaint when !full
-  DirtyRect logical;     // `dev` back in logical units (what ctx.damage() says)
-};
-
-// Decides between a full and a partial redraw. A full request (first build,
-// resize, device or context loss) or damage that covers the whole surface
-// gives a full redraw; anything else repaints just the damaged box.
-inline Plan plan(bool fullRequested, const DirtyRect &pending, float scale,
-                 int pw, int ph) noexcept {
-  Plan p;
-  if (fullRequested || pending.empty())
-    return p; // full
-  p.dev = toDevice(pending, scale, pw, ph);
-  if (p.dev.empty()) {
-    p.nothing = true;
-    p.full = false;
-    return p;
-  }
-  if (p.dev.x0 == 0 && p.dev.y0 == 0 && p.dev.x1 == pw && p.dev.y1 == ph)
-    return p; // covers everything
-  p.full = false;
-  p.logical = {p.dev.x0 / scale, p.dev.y0 / scale, p.dev.width() / scale,
-               p.dev.height() / scale};
-  return p;
-}
-} // namespace liteui_canvas_damage
-
-// ---- App-owned textures ---------------------------------------------------
-// How the bytes handed to CanvasTexture::update() encode transparency.
-enum class TextureAlpha : uint8_t {
-  Straight,     // colour is NOT multiplied by alpha (what CanvasImage holds)
-  Premultiplied // colour already multiplied by alpha: copied as-is, fastest
-};
-
-// A picture the APP owns and updates one rectangle at a time, then draws with
-// CanvasContext::drawTexture(). Built for tile-based progressive renderers:
-// a tile arrives, update() it, redraw; nothing else is re-sent or re-converted
-// (compare drawImage(), whose one-slot cache is keyed on the pixel buffer's
-// address and cannot see in-place edits).
-//
-// THREAD SAFE. A CanvasTexture is a plain CPU object: it can be created, updated
-// and destroyed on ANY thread, before a window exists, and one CanvasTexture can be
-// drawn in several canvases or windows. It keeps a premultiplied RGBA8 copy of
-// its pixels (4 bytes per pixel of CPU memory, on top of the GPU copy), which
-// is what makes it safe off the UI thread and lets a lost GPU device or
-// context be recovered without any help from the app. The GPU copy is created
-// lazily the first time the texture is drawn, and brought up to date with
-// ONLY the rectangles changed since then (glTexSubImage2D / CopyFromMemory).
-//
-//   auto tex = std::make_shared<CanvasTexture>(4096, 4096);
-//   tex->setNotify([&ui] { ui.wake(); });            // optional
-//   // worker thread: a tile finished
-//   tex->update(tx, ty, 256, 256, tilePixels, 256 * 4);
-//   damage->invalidate(tx * zoom, ty * zoom, 256 * zoom, 256 * zoom);
-//   // Canvas::onPaint
-//   ctx.drawTexture(tex, sx, sy, sw, sh, dx, dy, dw, dh);
-//
-// update() does NOT redraw anything by itself: a canvas only repaints when it
-// is told to (Canvas::damage), exactly as with any other
-// drawing.
-//
-// Format: only PixelFormat::RGBA8_UNORM is supported for now (valid() is false
-// for the others, so a float format fails loudly, not silently).
-//
-// CanvasTexture::wrap(image) is the variant for a picture that is already
-// built and never edited afterwards (a decoded photo, a finished render): it
-// SHARES the CanvasImage's pixels instead of copying them, so it costs no CPU
-// memory beyond the image itself. It is immutable (update()/clear() return
-// false / do nothing), takes the image's straight alpha as is, and
-// premultiplies when the pixels are first uploaded, on the thread that draws.
-// The caller promises not to modify the image while the texture exists;
-// replace the image (and wrap the new one) to change the picture.
-class CanvasTexture {
-public:
-  // One changed rectangle of the premultiplied RGBA8 pixels, rows contiguous.
-  struct Patch {
-    int x = 0, y = 0, w = 0, h = 0;
-    std::vector<uint8_t> px;
-  };
-  // What a consumer (a window's GPU cache) must apply to catch up.
-  struct Delta {
-    bool full = false;      // patches holds one patch covering the whole texture
-    uint64_t version = 0;   // pass back as `since` on the next collect()
-    std::vector<Patch> patches;
-  };
-
-  // Largest pixel buffer a CanvasTexture will allocate (the CPU copy).
-  static constexpr size_t kMaxBytes = size_t(1) << 31;
-
-  CanvasTexture(int width, int height, PixelFormat format = PixelFormat::RGBA8_UNORM,
-          TextureAlpha alpha = TextureAlpha::Straight)
-      : id_(nextId_.fetch_add(1, std::memory_order_relaxed) + 1), format_(format),
-        alpha_(alpha) {
-    if (width > 0 && height > 0 && format == PixelFormat::RGBA8_UNORM &&
-        static_cast<size_t>(width) <= kMaxBytes / 4 / static_cast<size_t>(height)) {
-      w_ = width;
-      h_ = height;
-      px_.assign(static_cast<size_t>(w_) * h_ * 4, 0); // transparent black
-    }
-  }
-  // See "wrap" above. Invalid (valid() is false) for a null or empty image,
-  // one whose pixel buffer is shorter than width * height * 4, or an oversized
-  // one.
-  explicit CanvasTexture(std::shared_ptr<const CanvasImage> image)
-      : id_(nextId_.fetch_add(1, std::memory_order_relaxed) + 1),
-        format_(PixelFormat::RGBA8_UNORM), alpha_(TextureAlpha::Straight),
-        src_(std::move(image)) {
-    if (src_ && src_->width > 0 && src_->height > 0 &&
-        static_cast<size_t>(src_->width) <=
-            kMaxBytes / 4 / static_cast<size_t>(src_->height) &&
-        src_->pixels.size() >=
-            static_cast<size_t>(src_->width) * src_->height * 4) {
-      w_ = src_->width;
-      h_ = src_->height;
-    } else {
-      src_.reset();
-    }
-  }
-  static std::shared_ptr<CanvasTexture>
-  wrap(std::shared_ptr<const CanvasImage> image) {
-    return std::make_shared<CanvasTexture>(std::move(image));
-  }
-  // True for a texture made by wrap(): it shows another image's pixels and
-  // cannot be updated.
-  bool wrapped() const { return src_ != nullptr; }
-  ~CanvasTexture() { deaths_.fetch_add(1, std::memory_order_relaxed); }
-  CanvasTexture(const CanvasTexture &) = delete;
-  CanvasTexture &operator=(const CanvasTexture &) = delete;
-
-  // False for non-positive or oversized dimensions and unsupported formats;
-  // update() then returns false and drawTexture() draws nothing.
-  bool valid() const { return w_ > 0; }
-  int width() const { return w_; }
-  int height() const { return h_; }
-  PixelFormat format() const { return format_; }
-  TextureAlpha alphaMode() const { return alpha_; }
-  uint64_t id() const { return id_; } // unique per CanvasTexture, never reused
-  // Bumped by every update()/clear(); lets an app see that something changed.
-  uint64_t version() const {
-    std::lock_guard<std::mutex> lk(m_);
-    return version_;
-  }
-
-  // Copies the w x h rectangle at (x, y) from `data` (row pitch `strideBytes`,
-  // at least w * 4) into the texture, converting straight alpha to
-  // premultiplied if the texture was made with TextureAlpha::Straight (done on
-  // the CALLING thread, outside the lock). The part outside the texture is
-  // clipped away, so edge tiles may overhang it. Returns false only for
-  // invalid arguments (invalid texture, null data, negative size, short
-  // stride); a rectangle entirely outside the texture returns true and
-  // changes nothing. Safe to call from any thread, concurrently.
-  bool update(int x, int y, int w, int h, const void *data, size_t strideBytes) {
-    if (src_ || !valid() || !data || w < 0 || h < 0)
-      return false; // a wrapped texture is immutable
-    if (w == 0 || h == 0)
-      return true;
-    const auto minRow = minimumRowBytes(static_cast<uint32_t>(w), format_);
-    if (!minRow || strideBytes < *minRow)
-      return false;
-    const long long x0 = x, y0 = y;
-    const long long cx0 = std::max<long long>(x0, 0);
-    const long long cy0 = std::max<long long>(y0, 0);
-    const long long cx1 = std::min<long long>(x0 + w, w_);
-    const long long cy1 = std::min<long long>(y0 + h, h_);
-    if (cx1 <= cx0 || cy1 <= cy0)
-      return true;
-    const size_t rw = static_cast<size_t>(cx1 - cx0);
-    const size_t rh = static_cast<size_t>(cy1 - cy0);
-    const uint8_t *src = static_cast<const uint8_t *>(data) +
-                         static_cast<size_t>(cy0 - y0) * strideBytes +
-                         static_cast<size_t>(cx0 - x0) * 4;
-    size_t srcStride = strideBytes;
-    thread_local std::vector<uint8_t> scratch;
-    if (alpha_ == TextureAlpha::Straight) {
-      scratch.resize(rw * rh * 4);
-      for (size_t r = 0; r < rh; ++r)
-        premultiplyRow(src + r * strideBytes, scratch.data() + r * rw * 4, rw);
-      src = scratch.data();
-      srcStride = rw * 4;
-    }
-    std::function<void()> n;
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      for (size_t r = 0; r < rh; ++r)
-        std::memcpy(&px_[((static_cast<size_t>(cy0) + r) * w_ +
-                          static_cast<size_t>(cx0)) *
-                         4],
-                    src + r * srcStride, rw * 4);
-      recordLocked({static_cast<int>(cx0), static_cast<int>(cy0),
-                    static_cast<int>(cx1), static_cast<int>(cy1)});
-      n = notify_;
-    }
-    if (n)
-      n();
-    return true;
-  }
-  // Places a whole CanvasImage (straight alpha) with its top-left at (x, y).
-  // Only valid on a Straight-alpha texture; returns false otherwise.
-  bool update(int x, int y, const CanvasImage &img) {
-    if (alpha_ != TextureAlpha::Straight || img.width <= 0 || img.height <= 0 ||
-        img.pixels.size() < static_cast<size_t>(img.width) * img.height * 4)
-      return false;
-    return update(x, y, img.width, img.height, img.pixels.data(),
-                  static_cast<size_t>(img.width) * 4);
-  }
-  // Resets every pixel to transparent black.
-  void clear() {
-    if (src_ || !valid())
-      return;
-    std::function<void()> n;
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      std::fill(px_.begin(), px_.end(), uint8_t(0));
-      recordLocked({0, 0, w_, h_});
-      n = notify_;
-    }
-    if (n)
-      n();
-  }
-  // Called after every update()/clear(), on the calling thread, with no lock
-  // held (so it may call back into the CanvasTexture). LiteUI::wake() is the
-  // intended callback. Set it before starting the threads that update.
-  void setNotify(std::function<void()> fn) {
-    std::lock_guard<std::mutex> lk(m_);
-    notify_ = std::move(fn);
-  }
-  // Copies the in-bounds w x h rectangle at (x, y) of the CPU copy out as
-  // premultiplied RGBA8, rows contiguous. False if it isn't fully inside.
-  bool readPixels(int x, int y, int w, int h, std::vector<uint8_t> &out) const {
-    if (!valid() || x < 0 || y < 0 || w <= 0 || h <= 0 || x > w_ - w ||
-        y > h_ - h)
-      return false;
-    out.resize(static_cast<size_t>(w) * h * 4);
-    if (src_) { // wrapped: premultiplied on the way out, like an upload
-      for (int r = 0; r < h; ++r)
-        premultiplyRow(&src_->pixels[(static_cast<size_t>(y + r) * w_ + x) * 4],
-                       &out[static_cast<size_t>(r) * w * 4],
-                       static_cast<size_t>(w));
-      return true;
-    }
-    std::lock_guard<std::mutex> lk(m_);
-    for (int r = 0; r < h; ++r)
-      std::memcpy(&out[static_cast<size_t>(r) * w * 4],
-                  &px_[(static_cast<size_t>(y + r) * w_ + x) * 4],
-                  static_cast<size_t>(w) * 4);
-    return true;
-  }
-
-  // ---- library-internal: how a GPU cache catches up ----
-  // Everything that changed since the consumer last saw version `since`
-  // (0 = never seen anything: one full patch). Several rectangles that overlap
-  // or sit inside each other are sent once; many scattered ones collapse into
-  // their bounding box; mostly-changed becomes a full patch. Pixels are copied
-  // under the lock, so the consumer never reads memory a worker is writing.
-  void collect(uint64_t since, Delta &out) const {
-    out.full = false;
-    out.patches.clear();
-    std::lock_guard<std::mutex> lk(m_);
-    out.version = version_;
-    if (!valid())
-      return;
-    if (since == 0) {
-      copyPatchLocked({0, 0, w_, h_}, out);
-      out.full = true;
-      return;
-    }
-    if (since >= version_)
-      return;
-    std::vector<Rect> rs;
-    for (const Change &c : log_)
-      if (c.version > since)
-        rs.push_back(c.r);
-    std::vector<Rect> keep;
-    for (size_t i = 0; i < rs.size(); ++i) {
-      bool inside = false;
-      for (size_t j = 0; j < rs.size() && !inside; ++j)
-        if (j != i && contains(rs[j], rs[i]) && (!(rs[i] == rs[j]) || j < i))
-          inside = true;
-      if (!inside)
-        keep.push_back(rs[i]);
-    }
-    long long area = 0;
-    for (const Rect &r : keep)
-      area += static_cast<long long>(r.width()) * r.height();
-    const long long total = static_cast<long long>(w_) * h_;
-    if (keep.empty())
-      return;
-    if (area * 5 >= total * 3) {
-      copyPatchLocked({0, 0, w_, h_}, out);
-      out.full = true;
-    } else if (keep.size() > 16) {
-      Rect u = keep[0];
-      for (const Rect &r : keep)
-        u = {std::min(u.x0, r.x0), std::min(u.y0, r.y0), std::max(u.x1, r.x1),
-             std::max(u.y1, r.y1)};
-      copyPatchLocked(u, out);
-    } else {
-      for (const Rect &r : keep)
-        copyPatchLocked(r, out);
-    }
-  }
-  // Total number of Textures destroyed so far (all threads). A GPU cache
-  // compares it with its last value to know when to look for dead entries.
-  static uint64_t deathCount() { return deaths_.load(std::memory_order_relaxed); }
-
-private:
-  using Rect = liteui_canvas_damage::DeviceRect;
-  struct Change {
-    uint64_t version;
-    Rect r;
-  };
-  static constexpr size_t kMaxLog = 64;
-  static bool contains(const Rect &a, const Rect &b) {
-    return a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1;
-  }
-  void recordLocked(const Rect &r) {
-    ++version_;
-    log_.push_back({version_, r});
-    if (log_.size() > kMaxLog) { // collapse: a superset is always safe
-      Rect u = log_[0].r;
-      for (const Change &c : log_)
-        u = {std::min(u.x0, c.r.x0), std::min(u.y0, c.r.y0),
-             std::max(u.x1, c.r.x1), std::max(u.y1, c.r.y1)};
-      log_.assign(1, Change{version_, u});
-    }
-  }
-  // Straight -> premultiplied RGBA8 for `n` pixels (same rounding as the
-  // canvas's image upload); opaque pixels are copied as is.
-  static void premultiplyRow(const uint8_t *s, uint8_t *d, size_t n) {
-    for (size_t i = 0; i < n; ++i, s += 4, d += 4) {
-      const unsigned a = s[3];
-      if (a == 255) {
-        d[0] = s[0];
-        d[1] = s[1];
-        d[2] = s[2];
-      } else {
-        d[0] = static_cast<uint8_t>((s[0] * a + 127) / 255);
-        d[1] = static_cast<uint8_t>((s[1] * a + 127) / 255);
-        d[2] = static_cast<uint8_t>((s[2] * a + 127) / 255);
-      }
-      d[3] = static_cast<uint8_t>(a);
-    }
-  }
-  void copyPatchLocked(const Rect &r, Delta &out) const {
-    Patch p;
-    p.x = r.x0;
-    p.y = r.y0;
-    p.w = r.width();
-    p.h = r.height();
-    p.px.resize(static_cast<size_t>(p.w) * p.h * 4);
-    if (src_) { // wrapped: read the shared image, premultiplying as we go
-      for (int row = 0; row < p.h; ++row)
-        premultiplyRow(
-            &src_->pixels[(static_cast<size_t>(r.y0 + row) * w_ + r.x0) * 4],
-            &p.px[static_cast<size_t>(row) * p.w * 4],
-            static_cast<size_t>(p.w));
-      out.patches.push_back(std::move(p));
-      return;
-    }
-    for (int row = 0; row < p.h; ++row)
-      std::memcpy(&p.px[static_cast<size_t>(row) * p.w * 4],
-                  &px_[(static_cast<size_t>(r.y0 + row) * w_ + r.x0) * 4],
-                  static_cast<size_t>(p.w) * 4);
-    out.patches.push_back(std::move(p));
-  }
-
-  static inline std::atomic<uint64_t> nextId_{0};
-  static inline std::atomic<uint64_t> deaths_{0};
-  const uint64_t id_;
-  int w_ = 0, h_ = 0;
-  const PixelFormat format_;
-  const TextureAlpha alpha_;
-  std::shared_ptr<const CanvasImage> src_; // set by wrap(): the shared pixels
-  mutable std::mutex m_;
-  std::vector<uint8_t> px_; // premultiplied RGBA8, w_ * h_ * 4 (empty if wrapped)
-  uint64_t version_ = 1;    // 0 is reserved for "consumer has seen nothing"
-  std::vector<Change> log_;
-  std::function<void()> notify_;
-};
-
-namespace liteui_texture {
-// One window's GPU-side mirror of the Textures it has drawn: a GPU handle per
-// CanvasTexture plus the version it holds. The backends (GL, Direct2D, the GL test
-// mock) supply only "create from the full pixels" and "apply one patch"; the
-// bookkeeping lives here, where it can be tested without a GPU. NOT thread
-// safe: use it from the UI thread only.
-template <class Handle> class TextureTable {
-public:
-  struct Entry {
-    std::weak_ptr<CanvasTexture> weak;
-    Handle handle{};
-    uint64_t seen = 0; // CanvasTexture::version() the GPU copy reflects
-  };
-  // Returns the entry for `t`, created or brought up to date first; nullptr
-  // when `t` is invalid or create() fails (nothing is stored, so the next
-  // call retries). create(const CanvasTexture&, const CanvasTexture::Patch& full, Handle&)
-  // -> bool; apply(Handle&, const CanvasTexture::Patch&). *changed is set when
-  // anything was uploaded.
-  template <class Create, class Apply>
-  Entry *sync(const std::shared_ptr<CanvasTexture> &t, Create &&create, Apply &&apply,
-              bool *changed = nullptr) {
-    if (changed)
-      *changed = false;
-    if (!t || !t->valid())
-      return nullptr;
-    auto it = map_.find(t->id());
-    if (it == map_.end()) {
-      CanvasTexture::Delta d;
-      t->collect(0, d);
-      Handle h{};
-      if (d.patches.empty() || !create(*t, d.patches.front(), h))
-        return nullptr;
-      Entry e;
-      e.weak = t;
-      e.handle = std::move(h);
-      e.seen = d.version;
-      it = map_.emplace(t->id(), std::move(e)).first;
-      if (changed)
-        *changed = true;
-      return &it->second;
-    }
-    Entry &e = it->second;
-    CanvasTexture::Delta d;
-    t->collect(e.seen, d);
-    for (const CanvasTexture::Patch &p : d.patches)
-      apply(e.handle, p);
-    if (changed && !d.patches.empty())
-      *changed = true;
-    e.seen = d.version;
-    return &e;
-  }
-  // Drops the entries whose CanvasTexture has been destroyed, calling
-  // destroy(Handle&) on each. Does nothing unless some CanvasTexture died since the
-  // last call, so it is cheap to call on every draw.
-  template <class Destroy> void sweep(Destroy &&destroy) {
-    const uint64_t deaths = CanvasTexture::deathCount();
-    if (deaths == lastDeaths_)
-      return;
-    lastDeaths_ = deaths;
-    for (auto it = map_.begin(); it != map_.end();) {
-      if (it->second.weak.expired()) {
-        destroy(it->second.handle);
-        it = map_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
-  // Drops every entry (device or context loss; or shutdown, with a destroy
-  // that really frees). On loss pass a destroy that does nothing: the GPU
-  // objects are already gone, and the next draw rebuilds them from the CPU copy.
-  template <class Destroy> void clear(Destroy &&destroy) {
-    for (auto &kv : map_)
-      destroy(kv.second.handle);
-    map_.clear();
-  }
-  size_t size() const { return map_.size(); }
-
-private:
-  std::unordered_map<uint64_t, Entry> map_;
-  uint64_t lastDeaths_ = 0;
-};
-} // namespace liteui_texture
-
-// Drawing surface handed to a Canvas's onPaint. Modeled after the HTML5 2D
-// context. Only declared here; the implementation lives in the
-// LITEUI_IMPLEMENTATION section (one translation unit per program).
-class CanvasContext {
-public:
-  struct TextMetricsResult {
-    float width;
-  };
-  float width() const;
-  float height() const;
-  // Device pixels per logical unit of the surface being drawn on (1 on a
-  // 96-dpi display, 2 on a 200% one, 1.25 ...). width()/height() and all
-  // drawing coordinates stay logical; the backing store is
-  // pixelWidth() x pixelHeight() device pixels. getImageData/putImageData
-  // address those raw device pixels, ignoring the transform.
-  float devicePixelRatio() const;
-  int pixelWidth() const;
-  int pixelHeight() const;
-  void save();
-  void restore();
-  void translate(float x, float y);
-  void rotate(float radians);
-  void scale(float sx, float sy);
-  void transformBy(float a, float b, float c, float d, float e, float f);
-  void setTransform(float a, float b, float c, float d, float e, float f);
-  void resetTransform();
-  void setFillColor(Color c);
-  void setFillGradient(const CanvasGradient &g);
-  void setStrokeColor(Color c);
-  void setStrokeGradient(const CanvasGradient &g);
-  void setLineWidth(float w);
-  void setLineCap(LineCap c);
-  void setLineJoin(LineJoin j);
-  void setMiterLimit(float m);
-  void setLineDash(const std::vector<float> &dashes);
-  void setLineDashOffset(float offset);
-  void setGlobalAlpha(float a);
-  void setGlobalCompositeOperation(CompositeOp op);
-  // How drawImage() filters the source (see ImageSampling). Default Smooth.
-  void setImageSampling(ImageSampling mode);
-  void setShadow(Color color, float blurPx, float offsetX, float offsetY);
-  void setFont(const std::string &family, float sizePx,
-               FontWeight weight = FontWeight::Regular,
-               FontStyle style = FontStyle::Normal);
-  void setTextAlign(TextAlign a);
-  void setTextBaseline(TextBaseline b);
-  void beginPath();
-  void closePath();
-  void moveTo(float x, float y);
-  void lineTo(float x, float y);
-  void quadraticCurveTo(float cpx, float cpy, float x, float y);
-  void bezierCurveTo(float c1x, float c1y, float c2x, float c2y, float x,
-                     float y);
-  void arc(float cx, float cy, float r, float startAngle, float endAngle,
-           bool ccw = false);
-  void arcTo(float x1, float y1, float x2, float y2, float radius);
-  void ellipse(float cx, float cy, float rx, float ry, float rotation,
-               float startAngle, float endAngle, bool ccw = false);
-  void rect(float x, float y, float w, float h);
-  void roundRect(float x, float y, float w, float h, float radius);
-  void fill(FillRule rule = FillRule::NonZero);
-  void stroke();
-  void clip(FillRule rule = FillRule::NonZero);
-  void fillRect(float x, float y, float w, float h);
-  void strokeRect(float x, float y, float w, float h);
-  void clearRect(float x, float y, float w, float h);
-  TextMetricsResult measureText(const std::string &text);
-  void fillText(const std::string &text, float x, float y, float maxWidth = -1);
-  void strokeText(const std::string &text, float x, float y,
-                  float maxWidth = -1);
-  void drawImage(const CanvasImage &img, float dx, float dy);
-  void drawImage(const CanvasImage &img, float dx, float dy, float dw,
-                 float dh);
-  void drawImage(const CanvasImage &img, float sx, float sy, float sw, float sh,
-                 float dx, float dy, float dw, float dh);
-  std::optional<CanvasImage> getImageData(float x, float y, float w, float h);
-  void putImageData(const CanvasImage &img, float dx, float dy);
-
-  // ---- App-owned textures (see CanvasTexture) ----
-  // Like drawImage(), but the source is a CanvasTexture the app updates in place:
-  // only the rectangles changed since the last draw are uploaded, and the
-  // current pixels are always what is drawn. The source rectangle
-  // (sx, sy, sw, sh) is in texture pixels and crops, the destination in
-  // logical units; transform, clip, globalAlpha, the composite operation and
-  // setImageSampling() all apply. A null, invalid or too-large texture draws
-  // nothing.
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx, float dy);
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx, float dy,
-                   float dw, float dh);
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float sx, float sy,
-                   float sw, float sh, float dx, float dy, float dw, float dh);
-
-  // ---- Partial redraw (see Canvas::damage) ----
-  // True when this onPaint call must repaint the WHOLE canvas: the first
-  // paint, a resize, a device/context loss, or reported damage that covers
-  // the whole canvas. The surface has been cleared to transparent.
-  bool isFullRepaint() const { return fullRepaint_; }
-  // The region this call must repaint, in logical units. For a partial
-  // repaint it is already cleared to transparent, drawing is clipped to it,
-  // and pixels outside it keep their previous contents (so repaint everything
-  // that intersects it, nothing else is required). It is the invalidated box
-  // rounded outward to whole device pixels. For a full repaint it is
-  // (0, 0, width(), height()).
-  DirtyRect damage() const {
-    return fullRepaint_ ? DirtyRect{0, 0, width(), height()} : damage_;
-  }
-
-protected:
-  // Only the library creates these (as the base of its platform backend).
-  CanvasContext() = default;
-  ~CanvasContext() = default;
-  CanvasContext(const CanvasContext &) = delete;
-  CanvasContext &operator=(const CanvasContext &) = delete;
-
-private:
-  friend class LiteUIImpl; // sets the damage state before calling onPaint
-  void setDamageState(const DirtyRect &r, bool full) {
-    damage_ = r;
-    fullRepaint_ = full;
-  }
-  DirtyRect damage_;
-  bool fullRepaint_ = true;
-};
-
-// Author-facing leaf node, addChild(Canvas)'d the same way Text is —
-// flattened into a View with isCanvas=true (see View::toView(Canvas)).
-// `onPaint` is invoked (with a CanvasContext bound to this node's own
-// backing surface) whenever the canvas needs to be redrawn: once after
-// the first layout, a resize, and again any time damage is reported through
-// `damage` (CanvasDamage::invalidate — that's the mechanism an interactive
-// canvas, like a paint program responding to pen strokes via `onPointerMove`,
-// uses to request the next redraw; a handler just captures the shared_ptr)
-// — plain drawing calls made once are *not* re-issued on every frame the
-// way a real-time game loop's draw callback would be. The canvas keeps its
-// pixels between onPaint calls and each call repaints only the invalidated
-// region (CanvasContext::damage()); treat onPaint as "redraw this region
-// from whatever app state it closes over" rather than "run every frame".
-struct Canvas {
-  Style style;
-  std::function<void(CanvasContext &)> onPaint;
-  // Pointer events — same semantics as on View (see the "Pointer events"
-  // comment near PointerEvent). A paint program wants onPointerDown/Move/Up.
-  PointerCallback onClick;
-  PointerHandler onDoubleClick;
-  PointerHandler onAuxClick;
-  PointerHandler onContextMenu;
-  PointerHandler onPointerDown;
-  PointerHandler onPointerMove;
-  PointerHandler onPointerUp;
-  PointerHandler onPointerCancel;
-  PointerHandler onPointerEnter;
-  PointerHandler onPointerLeave;
-  WheelHandler onWheel;
-  // File / text drop — same semantics as on View (see DropEvent).
-  DropHandler onDrop;
-  DropHandler onDragEnter;
-  DropHandler onDragOver;
-  DropHandler onDragLeave;
-  // The canvas keeps its pixels between onPaint calls. Report what changed
-  // through `damage` (CanvasDamage::invalidate, callable from any thread): the
-  // next onPaint then runs with ctx.damage() set to that region, only that
-  // region is cleared and drawn into (everything else is clipped away and
-  // untouched), and on the GPU backends only that region is resolved/uploaded.
-  // A canvas without `damage` is painted once (and again after a resize).
-  // Anything that destroys the pixels (first paint, resize, device loss) turns
-  // the next onPaint into a full repaint with ctx.isFullRepaint() true, so an
-  // onPaint must handle that case too. To repaint everything, invalidate
-  // DirtyRect::everything().
-  std::shared_ptr<CanvasDamage> damage;
-  bool focusable = false;
-  std::function<void()> onFocus;
-  std::function<void()> onBlur;
-  std::function<void(KeyEvent)> onKeyDown;
-  std::function<void(uint32_t)> onTextInput;
-};
-
-// Mutable state for an Image with a dynamic (callback) source, held by
-// shared_ptr so every copy of the View an Image flattens into (addChild
-// copies Views — same reasoning as TextInputState above) still shares
-// one live "currently resolved pixels" cache. Untouched for a plain
-// static source (a fixed shared_ptr, or path/memoryData decoded once at
-// build time) — those just populate `pixels` a single time and `dirty`
-// never flips again after the first paint.
-struct ImageState {
-  std::shared_ptr<CanvasImage> pixels;
-  // The canvas's damage handle (the very first paint is always a full one).
-  std::shared_ptr<CanvasDamage> damage = std::make_shared<CanvasDamage>();
-  void markDirty() { damage->invalidate(DirtyRect::everything()); }
-  // High-precision source (Image::hdrSource): the buffer last seen, and the
-  // RGBA8 display copy in `pixels` derived from it. Replaced display copies
-  // stay in `retired` until the next paint has drawn the new one, so a new
-  // copy can never reuse a freed copy's address and fool the backends'
-  // bitmap cache (keyed on pixel-buffer identity) into a stale hit.
-  std::shared_ptr<ImageBuffer> hdr;
-  DisplaySettings settings; // settings `pixels` was built with
-  std::vector<std::shared_ptr<CanvasImage>> retired;
-};
-
-// Author-facing leaf node, addChild(Image)'d the same way Canvas/Text
-// are — flattens into an isCanvas View whose onPaint blits a decoded
-// CanvasImage (see View::toView(Image)). Set exactly one of `path` /
-// `source`: `path` is decoded synchronously via liteui_image::decodeFile at
-// addChild time; `source` is used as-is (for procedurally generated pixels, or
-// pixels the app decoded/cached itself). `hdrSource` takes an ImageBuffer
-// (e.g. RGBA32_FLOAT) instead and takes precedence over the others; see
-// the field. If nothing yields a usable image, the node simply paints
-// nothing (onError still fires).
-struct Image {
-  Style style;
-  std::string path;
-  std::vector<uint8_t> memoryData;
-  // Works exactly like Text::label: assign a plain
-  // std::shared_ptr<CanvasImage> for a fixed image (as before), or a
-  // std::function<std::shared_ptr<CanvasImage>()> to have it re-polled
-  // every dispatch cycle (click/key/timer) the same way a Text label
-  // re-polls its own callback. Return a *different* shared_ptr when the
-  // picture actually changes (comparison is by pointer, not pixel
-  // content — cheap, and matches how the app naturally already tracks
-  // "which image is current" in its own state) and this node repaints
-  // itself with the new pixels; no addChild/setRoot needed.
-  Dynamic<std::shared_ptr<CanvasImage>> source;
-  ObjectFit fit = ObjectFit::Fill;
-  // How the picture is filtered when it is scaled (see ImageSampling): Smooth
-  // by default; Nearest for crisp pixel blocks; Auto for crisp when zoomed in
-  // and smooth when zoomed out. Fixed for the life of the node.
-  ImageSampling sampling = ImageSampling::Smooth;
-  // Painted behind the image before it's drawn — visible in the
-  // letterboxed margins Contain/ScaleDown/None can leave. Alpha 0
-  // (default) means "leave transparent".
-  Color backgroundColor = Color{0, 0, 0, 0};
-  // Fired once, synchronously, from addChild(Image) — decoding happens
-  // eagerly, not on a background thread — with the image's pixel
-  // dimensions if decoding succeeded.
-  std::function<void(int width, int height)> onLoad;
-  std::function<void(const std::string &error)> onError;
-  // High-precision source, same fixed-or-callback rules (and pointer-compare
-  // change detection) as `source`. The buffer is converted once per new
-  // pointer to an RGBA8 display copy (liteui_image::toCanvasImage): RGBA32F
-  // is treated as linear light, clamped and sRGB-encoded, with no tone
-  // mapping; an RGBA8 buffer is shown unchanged. Mutating a buffer in place
-  // is not detected: hand over a new shared_ptr. Declared last so existing
-  // positional initialisation of Image keeps working.
-  Dynamic<std::shared_ptr<ImageBuffer>> hdrSource;
-  // Output transform for hdrSource (exposure, clamp mode). Fixed, or a
-  // callback polled every dispatch cycle like `source`: when the returned
-  // settings differ from the last ones the display copy is rebuilt and the
-  // node repaints, so an exposure slider needs no new buffer. Ignored for
-  // RGBA8 buffers and for the other sources.
-  Dynamic<DisplaySettings> displaySettings;
-};
-
-// Mutable state for a TextInput, held by shared_ptr so every copy of the
-// View a TextInput flattens into (addChild copies Views) still shares one
-// live cursor/focus/blink state.
-struct TextInputState {
-  std::string text;
-  size_t cursor = 0; // byte offset; ASCII-only, same limitation as before
-  bool focused = false;
-  bool blinkOn = true;
-  // The canvas's damage handle (the very first paint is always a full one).
-  std::shared_ptr<CanvasDamage> damage = std::make_shared<CanvasDamage>();
-  void markDirty() { damage->invalidate(DirtyRect::everything()); }
-  int blinkTimerHandle = -1;
-  float scrollOffset = 0.0f;
-  bool requestFocus = false;
-};
-
-// Author-facing single-line text field. addChild(TextInput) flattens this
-// into a Canvas-backed View (see View::toView(TextInput)) with a blinking
-// caret, click-to-position, arrow-key navigation, and text editing already
-// wired up. For anything this doesn't cover, build a Canvas node by hand
-// using the same liteui_text::caretIndexForX helper this uses internally.
-struct TextInput {
-  Style style;
-  std::string text;
-  std::string placeholder;
-  float fontSize = 16.0f;
-  FontWeight fontWeight = FontWeight::Regular;
-  std::string fontFamily;
-  Color textColor = Color{0, 0, 0};
-  Color placeholderColor = Color{160, 160, 160};
-  Color caretColor = Color{20, 20, 20};
-  Color borderColor = Color{180, 180, 180};
-  Color focusedBorderColor = Color{50, 120, 220};
-  float leftPadding = 6.0f;
-  std::function<void(const std::string &)> onChange;
-  std::function<void(const std::string &)> onSubmit; // fires on Enter
-
-  std::shared_ptr<TextInputState> state = std::make_shared<TextInputState>();
-};
-
-// Author-facing leaf node, addChild(Svg)'d the same way Image is — parses
-// and flattens into an isCanvas View whose onPaint replays the parsed
-// vector shapes through CanvasContext (see View::toView(Svg)). Unlike
-// Image, this stays fully vector: it re-renders at whatever pixel size the
-// node's box resolves to, including across a window resize, so it never
-// blurs the way a pre-rasterized bitmap would.
-//
-// Known limitations (fine for v1, revisit if needed): no gradients,
-// patterns, clipPath/mask, text, or CSS stylesheets (<style> blocks /
-// class selectors) — only presentation attributes and inline style="" on
-// individual elements. <use> resolves both href and xlink:href, supports
-// x/y offset and its own transform/style context, and is guarded against
-// reference cycles and excessive nesting depth — but a referenced
-// <symbol>'s own width/height/viewBox/preserveAspectRatio is not honored
-// (it's rendered at its natural coordinates, un-rescaled, same as a plain
-// <g>). Group opacity is approximated by folding into each descendant
-// shape's own fill/stroke alpha rather than true isolated-layer
-// compositing, so it won't look exactly right where a group's shapes
-// overlap each other.
-struct Svg {
-  Style style;
-  std::string path;   // exactly one of path / source should be set
-  std::string source; // inline SVG XML text, used if path is empty
-  ObjectFit fit = ObjectFit::Contain; // SVG's default "meet" == Contain
-  Color backgroundColor = Color{0, 0, 0, 0};
-  std::function<void()> onLoad;
-  std::function<void(const std::string &error)> onError;
-};
-
-// A node in the retained layout tree. Set `style` and `children`; the engine
-// fills in `computed` (absolute window pixel coordinates) during layout.
-// Renderers only ever read `computed`, never re-derive it from `style`.
-class View {
-public:
-  Style style;
-  std::vector<View> children;
-
-  // Identity within a keyed sibling list. Set automatically by
-  // reconcileChildren from the key that built this node; empty means
-  // "not keyed" — such a child is never matched across a rebuild.
-  std::string key;
-
-  // Keyed children. Instead of filling `children` up front, a view can
-  // declare which keys it should hold and how to build one child per key.
-  // checkForUpdates() polls keysSource after every dispatched event; when
-  // the list differs from what's currently built, reconcileChildren()
-  // matches old children to new keys by `key` and moves survivors over
-  // untouched — cached text texture/layout, canvas surface, scroll offset
-  // and hover state included — so adding or removing one row costs one
-  // build, not a re-rasterization of the whole list.
-  std::function<std::vector<std::string>()> keysSource;
-  std::function<View(const std::string &key)> itemBuilder;
-
-  // True for a View created via addChild(Text) — a text leaf. isText
-  // implies children.empty() always; text/textStyle are meaningless
-  // otherwise.
-  bool isText = false;
-  Dynamic<std::string> text;
-  TextStyle textStyle;
-
-  // True for a View created via addChild(Canvas) — a canvas leaf. isCanvas
-  // implies children.empty() always (a canvas has no flow children of its
-  // own); onPaint is meaningless otherwise. See the Canvas struct's own
-  // comment for what "invoked" means here.
-  bool isCanvas = false;
-  std::function<void(CanvasContext &)> onPaint;
-
-  // ---- Pointer events (DOM pointer-events model) -------------------------
-  // Full dispatch/capture/bubbling rules: see the "Pointer events" comment
-  // above PointerEvent. In short: events go to the deepest view with a
-  // handler, bubble up through ancestors with handlers until one calls
-  // e.stopPropagation(), and a press captures the pointer so drags keep
-  // working outside the view. Buttons are a field, not separate handlers:
-  // `if (e.button == MouseButton::Middle) ...`.
-  PointerHandler onPointerDown;
-  PointerHandler onPointerMove; // hover (buttons == 0) and drag moves
-  PointerHandler onPointerUp;
-  // The press can no longer complete: the OS took the mouse (alt-tab, a
-  // system dialog, a window-move grab) or a scroll pan claimed it.
-  PointerHandler onPointerCancel;
-  // Do not bubble. Follow the same hover flag as Style::hoverColor.
-  PointerHandler onPointerEnter;
-  PointerHandler onPointerLeave;
-  PointerHandler onDoubleClick; // after a 2nd left click (clickCount == 2)
-  PointerHandler onAuxClick;    // middle-button click
-  PointerHandler onContextMenu; // right-button click, fired on release
-  WheelHandler onWheel;         // falls through to overflow scrolling unless
-                                // a handler calls e.stopPropagation()
-
-  // File / text dragged in from another application. See DropEvent for the
-  // full rules. A view with onDrop is a drop target; the others are optional
-  // and only ever fire on the view that has onDrop.
-  DropHandler onDrop;
-  DropHandler onDragEnter;
-  DropHandler onDragOver;
-  DropHandler onDragLeave;
-
-  // Left-button click (press and release on the same view). Accepts
-  // `[&](PointerEvent &e) {...}` (bubbles unless stopped) or the shorter
-  // `[&] {...}` (runs, then ends bubbling) — see PointerCallback.
-  PointerCallback onClick;
-
-  // Fired once per relayout(), right after placeNode() finalizes this
-  // node's absolute on-screen box. Lets the app read a view's real
-  // x/y/w/h to drive some other view's position — e.g. anchoring a
-  // dropdown/menu to the button that opened it.
-  std::function<void(float x, float y, float w, float h)> onLayout;
-
-  // Set true to make this view eligible to receive keyboard focus via
-  // click-to-focus (see LiteUI::setFocus). Views default to non-focusable
-  // — a plain container/box should never steal focus from whatever the
-  // user was actually typing into.
-  bool focusable = false;
-
-  // Fired when this view gains/loses keyboard focus. Typical use: a text
-  // input shows/hides its caret here.
-  std::function<void()> onFocus;
-  std::function<void()> onBlur;
-
-  std::function<bool()> wantsFocus;
-
-  // Fired only while this view is the focused view (see LiteUI::focusedView_).
-  // No bubbling in v1 — exactly one view receives these, the one that has
-  // focus. onKeyDown fires on repeat too (both platform-native repeat on
-  // Windows, and LiteUI's own repeat timer on Linux — see the Linux
-  // keyboard listener).
-  std::function<void(KeyEvent)> onKeyDown;
-  std::function<void(KeyEvent)> onKeyUp;
-
-  // Fired only while focused, with an already-composed UTF-32 codepoint —
-  // this is what a text field should append, not onKeyDown. Separate from
-  // onKeyDown because "what character was typed" depends on shift/layout/
-  // dead keys in a way a raw Key never captures.
-  std::function<void(uint32_t codepoint)> onTextInput;
-
-  // isCanvas nodes only. Library-internal hook for the built-in Image node:
-  // polled every dispatch cycle, before canvasDamage is drained, so it can
-  // pick up a new dynamic source and report it through canvasDamage.
-  std::function<void()> canvasPoll;
-  // See Canvas::damage. isCanvas nodes only.
-  std::shared_ptr<CanvasDamage> canvasDamage;
-
-  Dynamic<bool> disabled = false;
-
-  struct Computed {
-    float x = 0, y = 0, w = 0, h = 0; // border-box, absolute window coords
-
-    // Set by LiteUI::updateHover from pointer position on every move
-    // event; drives style.hoverColor at paint time. Not app-sourced.
-    mutable bool isHovered = false;
-
-    // True whenever this node's own paint output may be stale — flipped
-    // by checkForUpdates()/updateHover() on any actual change. Nothing reads or
-    // clears it yet (both paintView/renderView walk unconditionally today);
-    // this is scaffolding for per-node skip logic later.
-    mutable bool dirty = true;
-
-    // Only meaningful when style.overflowX/Y != Visible. contentW/contentH
-    // is how big this view's children naturally want to be (the scrollable
-    // extent); scrollX/scrollY is how far the content is currently
-    // scrolled, always clamped to [0, max(0, content - viewport)]. A
-    // non-scrollable view leaves these at 0 and they're simply unused.
-    float contentW = 0, contentH = 0;
-    float scrollX = 0, scrollY = 0;
-
-    // Only meaningful for isCanvas nodes. Starts true so the very first
-    // paint/render pass always invokes onPaint at least once; cleared by
-    // whichever backend (re)builds the cached backing surface below, and
-    // set again only by reported damage or a resize (see
-    // ensureCanvasTargetGl/ensureCanvasTarget) — plain repaints (e.g. from
-    // an unrelated sibling's hover change) do NOT re-invoke onPaint.
-    mutable bool canvasNeedsRedraw = true;
-    // What the pending redraw has to repaint. `Full`
-    // starts true and is set again by anything that destroys the pixels;
-    // otherwise canvasDamageRect is the bounding box of the invalidated
-    // rectangles drained since the last repaint (logical units). Both are
-    // reset by the backend after onPaint ran. UI thread only.
-    mutable bool canvasFullRepaint = true;
-    mutable DirtyRect canvasDamageRect;
-
-    // Last polled result when text/disabled/value hold a callback; unused
-    // (and untouched) when they hold a plain value — see resolveDynamic.
-    mutable std::string resolvedText;
-    mutable bool resolvedDisabled = false;
-    mutable float resolvedValue = 0.0f;
-    mutable Color resolvedBackgroundColor{0, 0, 0, 0};
-    mutable Size resolvedWidth = Size::fit();
-    mutable Size resolvedHeight = Size::fit();
-    mutable float resolvedBorderWidth = 0.0f;
-    mutable Color resolvedBorderColor{0, 0, 0};
-    mutable float resolvedBorderRadius = 0.0f;
-    mutable float resolvedLeft = std::numeric_limits<float>::quiet_NaN();
-    mutable float resolvedTop = std::numeric_limits<float>::quiet_NaN();
-    mutable float resolvedRight = std::numeric_limits<float>::quiet_NaN();
-    mutable float resolvedBottom = std::numeric_limits<float>::quiet_NaN();
-    mutable Display resolvedDisplay = Display::Flex;
-    mutable Visibility resolvedVisibility = Visibility::Visible;
-    mutable Cursor resolvedCursor = Cursor::Inherit;
-    mutable int resolvedZIndex = 0;
-    mutable Color resolvedTextColor{0, 0, 0};
-    mutable float resolvedFontSize = 16.0f;
-    mutable FontWeight resolvedFontWeight = FontWeight::Regular;
-    mutable FontStyle resolvedFontStyle = FontStyle::Normal;
-    mutable EdgeInsets resolvedMargin;
-    mutable EdgeInsets resolvedPadding;
-    mutable std::optional<Color> resolvedScrollTrackColor;
-    mutable std::optional<Color> resolvedScrollThumbColor;
-    // Key list the current `children` were built for; compared against
-    // keysSource each poll to decide whether to reconcile at all.
-    mutable std::vector<std::string> resolvedKeys;
-
-    // Cached platform text backing for isText nodes, rebuilt by the
-    // renderer whenever the width it was built for goes stale (a resize
-    // or relayout can change how the text wraps). `mutable` so paint
-    // code — which only ever sees a `const View&` — can lazily build/
-    // rebuild this. Nothing here is ever auto-freed by a destructor (see
-    // View::freeTextResources) since Views get copied while a tree is
-    // being built (e.g. `root.addChild(heading)` copies `heading`), and
-    // an auto-freeing destructor would risk a double-Release/double-
-    // glDelete across those copies.
-#if defined(_WIN32)
-    mutable IDWriteTextLayout *textLayout = nullptr;
-    mutable float textLayoutBuiltForWidth = -1.0f;
-    mutable std::string textLayoutBuiltForText;
-    // Font values the layout above was built for — a Dynamic<> fontSize/
-    // fontWeight/fontStyle can change without the text or the box width
-    // changing, and that alone must still invalidate the cached layout.
-    mutable float textLayoutBuiltForFontSize = -1.0f;
-    mutable FontWeight textLayoutBuiltForFontWeight = FontWeight::Regular;
-    mutable FontStyle textLayoutBuiltForFontStyle = FontStyle::Normal;
-    // The GPU texture this canvas node renders into: a render-target
-    // bitmap (ID2D1Bitmap1, B8G8R8A8 premultiplied) on the window's
-    // Direct3D 11 device, the size of the node's inner (padding-excluded)
-    // content box. onPaint draws into it through a Direct2D device
-    // context, and the renderer then draws it into the window every paint
-    // pass (see LiteUI::ensureCanvasTarget/paintCanvas) — it never leaves
-    // video memory unless the app calls getImageData. Rebuilt whenever the
-    // content box resizes, and dropped (then lazily rebuilt) when the
-    // device is lost.
-    mutable ID2D1Bitmap1 *canvasBitmap = nullptr;
-    // CPU-readable twin of canvasBitmap, created on the first getImageData
-    // and reused for later calls (a GPU texture can't be mapped directly).
-    mutable ID2D1Bitmap1 *canvasStaging = nullptr;
-    mutable float canvasBuiltForWidth = -1.0f, canvasBuiltForHeight = -1.0f;
-    // Caches the ID2D1Bitmap most recently uploaded by this canvas node's
-    // own CanvasContext::drawImage() (see that method's comment), keyed on
-    // the source CanvasImage's pixel buffer identity+size+dimensions. A
-    // repeat draw of the SAME image content — e.g. re-painting at a new
-    // zoom level, or a window resize that leaves the image itself
-    // untouched — reuses this instead of reconverting+reuploading every
-    // pixel again. It is a plain device resource (any context on the same
-    // Direct2D device can draw it), so it survives a canvas resize; it is
-    // released on teardown and on device loss (freeTextResources).
-    mutable ID2D1Bitmap *cachedImageBitmap = nullptr;
-    mutable const void *cachedImagePixels = nullptr;
-    mutable size_t cachedImagePixelsSize = 0;
-    mutable int cachedImageW = -1, cachedImageH = -1;
-#else
-    mutable unsigned int textTexture = 0;
-    mutable int textTexW = 0, textTexH = 0;
-    mutable float textTextureBuiltForWidth = -1.0f;
-    mutable std::string textTextureBuiltForText;
-    // See textLayoutBuiltForFontSize/Weight/Style above — same reasoning,
-    // Linux/Cairo side.
-    mutable float textTextureBuiltForFontSize = -1.0f;
-    mutable FontWeight textTextureBuiltForFontWeight = FontWeight::Regular;
-    mutable FontStyle textTextureBuiltForFontStyle = FontStyle::Normal;
-    mutable unsigned int canvasTexture = 0;
-    // GPU canvas target: canvasTexture above is the node's RGBA8 target;
-    // canvasFbo wraps it. With multisampling available, drawing goes to
-    // canvasMsaaFbo (colour+depth/stencil renderbuffers) and is resolved
-    // into canvasTexture; otherwise canvasDsRb is attached to canvasFbo
-    // itself.
-    mutable unsigned int canvasFbo = 0;
-    mutable unsigned int canvasMsaaFbo = 0;
-    mutable unsigned int canvasMsaaColorRb = 0;
-    mutable unsigned int canvasDsRb = 0;
-    mutable float canvasBuiltForWidth = -1.0f, canvasBuiltForHeight = -1.0f;
-    // Caches the premultiplied RGBA8 texture of the image most recently drawn
-    // by this canvas node's own CanvasContext::drawImage() (see that
-    // method's comment), keyed on the source CanvasImage's pixel buffer
-    // identity+size+dimensions (the fields below). A repeat draw of the
-    // SAME image content — e.g. re-painting at a new zoom level, or a
-    // window resize that leaves the image untouched — reuses it instead
-    // of re-uploading every pixel. It survives a canvas resize; released
-    // in freeTextResources, or replaced when drawImage sees a different
-    // pixel buffer.
-    mutable unsigned int cachedImageTexture = 0;
-    mutable bool cachedImageMips = false; // texture above has its mip chain
-    mutable const void *cachedImagePixels = nullptr;
-    mutable size_t cachedImagePixelsSize = 0;
-    mutable int cachedImageW = -1, cachedImageH = -1;
-#endif
-  } computed;
-
-  void addChild(View child) { children.push_back(std::move(child)); }
-  void addChild(Text t) { children.push_back(toView(std::move(t))); }
-  void addChild(Canvas c) { children.push_back(toView(std::move(c))); }
-  void addChild(TextInput ti) { children.push_back(toView(std::move(ti))); }
-  void addChild(Image img) { children.push_back(toView(std::move(img))); }
-  void addChild(Svg s) { children.push_back(toView(std::move(s))); }
-
-  // Whether this view clips/scrolls on the given axis.
-  bool scrollsX() const { return style.overflowX != Overflow::Visible; }
-  bool scrollsY() const { return style.overflowY != Overflow::Visible; }
-
-  // Maximum scrollX/scrollY this view can currently have, given its last
-  // computed content size vs its viewport size. 0 when content fits (or
-  // the axis doesn't scroll).
-  float maxScrollX() const {
-    return std::max(0.0f, computed.contentW - computed.w);
-  }
-  float maxScrollY() const {
-    return std::max(0.0f, computed.contentH - computed.h);
-  }
-
-  // Frees this node's cached text- and canvas-rendering resources (if
-  // any) and recurses into children. Must be called explicitly before a
-  // tree is discarded/replaced — see setRoot() and ~LiteUI(), the only
-  // two places a live tree is actually retired. (The name predates
-  // Canvas support; kept as-is rather than renamed to minimize disruption
-  // to any code already calling it.)
-  void freeTextResources();
-
-private:
-  static View toView(Text t);
-  static View toView(Canvas c);
-  static View toView(TextInput ti);
-  static View toView(Image img);
-  static View toView(Svg s);
-};
-
-// The application window. Declared here as a thin handle; the platform
-// implementation (Win32 / Wayland) lives in the LITEUI_IMPLEMENTATION section.
-class LiteUIImpl;
-class LiteUI {
-public:
-  // hideTitlebar (default true): the library draws NO window chrome, so the
-  // app builds its own top bar from the Views and the request* calls below
-  // (requestMove / requestMinimize / requestMaximize / requestClose, plus
-  // setOnCloseRequest / forceClose). On Linux there is never a built-in
-  // titlebar and the flag is ignored. On Windows pass false to get the native
-  // caption and borders back instead. Frameless windows keep their edge
-  // resize handles on both platforms.
-  explicit LiteUI(const std::string &title = "Window", int width = -1,
-                  int height = -1, bool hideTitlebar = true);
-  ~LiteUI();
-  LiteUI(const LiteUI &) = delete;
-  LiteUI &operator=(const LiteUI &) = delete;
-
-  // Blocks the calling thread and pumps the platform's event loop.
-  void run();
-  // Sets (or replaces) the root of the layout tree, lays it out immediately,
-  // and triggers a repaint.
-  void setRoot(View view);
-
-  void requestClose();
-  void requestMinimize();
-  // Toggles: maximizes if the window is normal, restores it if maximized.
-  void requestMaximize();
-  void requestMove();
-  // Whether the window is currently maximized (for a maximize/restore icon
-  // on an app-drawn top bar). Poll it from a Text label source.
-  bool isMaximized() const;
-  // Handler invoked when the user asks to close the window; it must call
-  // forceClose() itself. With no handler, close requests close immediately.
-  void setOnCloseRequest(std::function<void()> fn);
-  // Closes the window immediately, bypassing onCloseRequest.
-  void forceClose();
-  KeyModifiers modifiers() const;
-
-  // Runs fn every `ms` milliseconds until removeInterval() is called with the
-  // returned handle. Each tick polls Dynamic<> sources and repaints.
-  int addInterval(int ms, std::function<void()> fn);
-  void removeInterval(int handle);
-  void setWindowBackground(Color c);
-  // Window-wide default scrollbar colors (a view's own Style colors override).
-  void setScrollbarColors(Color track, Color thumb);
-  // App-global shortcut, checked before the focused view's onKeyDown.
-  void addShortcut(KeyModifiers mods, Key key, std::function<void()> fn);
-  void requestRepaint();
-  static LiteUI *current();
-
-  // Wakes the event loop from ANY thread (the one call that is safe off the
-  // UI thread). Wakes coalesce; the caller must join all threads that can
-  // still call wake() before this LiteUI is destroyed.
-  void wake();
-  // Handler run on the UI thread once per coalesced wake, before the repaint.
-  void setWakeHandler(std::function<void()> fn);
-
-  // Device pixels per logical unit of this window: 1.0 on a 96-dpi display,
-  // 2.0 on a 200% one, fractional values (1.25, 1.5, ...) are common. Layout,
-  // events and all drawing coordinates are logical; use this to size things
-  // that are measured in real pixels (a "100%" zoom, 1:1 bitmaps, @2x assets).
-  float contentScale() const;
-  // Runs on the UI thread, before the relayout, whenever contentScale()
-  // changes (the window moved to a monitor with another scale, or the user
-  // changed the display scale). The window is laid out and repainted
-  // afterwards. Set it from the UI thread.
-  void setScaleChangedHandler(std::function<void()> fn);
-  // Window-level file / text drop. Called, on the UI thread, for a drop that
-  // lands where no view has an onDrop handler (see DropEvent); with one set,
-  // the whole window accepts drags. Set it from the UI thread.
-  void setFileDropHandler(std::function<void(DropEvent &)> fn);
-
-private:
-  LiteUIImpl *p_;
-};
-
-#endif // LITEUI_HPP_INCLUDED
-
-// ======================================================================
-// Implementation. Compiled only in the one translation unit that defines
-// LITEUI_IMPLEMENTATION before including this header.
-// ======================================================================
-#if defined(LITEUI_IMPLEMENTATION) && !defined(LITEUI_IMPLEMENTATION_DONE)
-#define LITEUI_IMPLEMENTATION_DONE
-
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2954,19 +25,19 @@ private:
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <d3d11.h>
-#include <dxgi1_2.h>
 #include <d2d1.h>
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
+#include <d3d11.h>
 #include <dwrite.h>
 #include <dwrite_1.h>
+#include <dxgi1_2.h>
 #include <dxgiformat.h> // DXGI_FORMAT_R8G8B8A8_UNORM, used by Canvas::drawImage/putImageData
+#include <ole2.h> // OleInitialize, RegisterDragDrop, IDropTarget (file drop)
+#include <shellapi.h> // DragAcceptFiles / DragQueryFileW (the WM_DROPFILES fallback)
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <windows.h>
-#include <ole2.h>     // OleInitialize, RegisterDragDrop, IDropTarget (file drop)
-#include <shellapi.h> // DragAcceptFiles / DragQueryFileW (the WM_DROPFILES fallback)
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
 #endif
@@ -2981,23 +52,23 @@ private:
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "shell32")
 #else
-#include "xdg-decoration-client-protocol.h" // Generated client bindings for the xdg-decoration protocol (server-side vs client-side decorations).
-#include "xdg-shell-client-protocol.h" // Generated client bindings for the xdg-shell protocol (toplevel windows, configure events).
+#include "fractional-scale-client-protocol.h" // Generated client bindings for wp-fractional-scale-v1 (the compositor's preferred, possibly fractional, scale).
 #include "tablet-client-protocol.h" // Generated client bindings for tablet-unstable-v2 (pen pressure/tilt/eraser/barrel buttons).
 #include "viewporter-client-protocol.h" // Generated client bindings for wp_viewporter (decouples buffer size from surface size: HiDPI).
-#include "fractional-scale-client-protocol.h" // Generated client bindings for wp-fractional-scale-v1 (the compositor's preferred, possibly fractional, scale).
+#include "xdg-decoration-client-protocol.h" // Generated client bindings for the xdg-decoration protocol (server-side vs client-side decorations).
+#include "xdg-shell-client-protocol.h" // Generated client bindings for the xdg-shell protocol (toplevel windows, configure events).
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h> // OpenGL ES 3.0 (superset of the ES 2.0 entry points used so far)
 #include <cairo/cairo.h>
-#include <cstdio> // popen, pclose, fgets
+#include <cctype>  // tolower: case-insensitive MIME matching
+#include <chrono>  // steady_clock: input-serial age for the native clipboard
+#include <csignal> // signal(SIGPIPE): the clipboard image writer
+#include <cstdio>  // popen, pclose, fgets
 #include <fcntl.h>
 #include <jpeglib.h>
 #include <pango/pangocairo.h> // Text shaping/layout + measurement; rendering still goes through GL (see ensureTextTexture)
 #include <png.h>
-#include <cctype> // tolower: case-insensitive MIME matching
-#include <chrono> // steady_clock: input-serial age for the native clipboard
-#include <csignal> // signal(SIGPIPE): the clipboard image writer
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -3557,7 +628,8 @@ inline bool startsWithNoCase(const std::string &s, const char *prefix) {
 // one with an embedded NUL is dropped. Every other URI is appended to `other`
 // (when given), verbatim.
 inline std::vector<std::string>
-parseUriList(const std::string &data, std::vector<std::string> *other = nullptr) {
+parseUriList(const std::string &data,
+             std::vector<std::string> *other = nullptr) {
   std::vector<std::string> paths;
   size_t pos = 0;
   while (pos <= data.size()) {
@@ -3566,8 +638,8 @@ parseUriList(const std::string &data, std::vector<std::string> *other = nullptr)
       end = data.size();
     std::string line = data.substr(pos, end - pos);
     pos = end + 1;
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' ||
-                             line.back() == '\t'))
+    while (!line.empty() &&
+           (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
       line.pop_back();
     if (line.empty() || line[0] == '#')
       continue;
@@ -3580,8 +652,8 @@ parseUriList(const std::string &data, std::vector<std::string> *other = nullptr)
     std::string path;
     if (rest.rfind("//", 0) == 0) {
       const size_t slash = rest.find('/', 2);
-      const std::string host =
-          rest.substr(2, slash == std::string::npos ? std::string::npos : slash - 2);
+      const std::string host = rest.substr(
+          2, slash == std::string::npos ? std::string::npos : slash - 2);
       if (slash == std::string::npos)
         continue;
       if (!host.empty() && host != "localhost")
@@ -3701,7 +773,8 @@ inline std::vector<std::string> parseDropFiles(const uint8_t *p, size_t n) {
 class OleDropTarget final : public IDropTarget {
 public:
   using Convert = std::function<void(POINTL screen, float &x, float &y)>;
-  OleDropTarget(Hooks h, Convert c) : hooks_(std::move(h)), convert_(std::move(c)) {}
+  OleDropTarget(Hooks h, Convert c)
+      : hooks_(std::move(h)), convert_(std::move(c)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
     if (!ppv)
@@ -3830,7 +903,8 @@ inline std::string &internalFallback() {
 }
 
 // Same idea for images: the in-process copy made by setImageWithFallback,
-// consulted only when the OS clipboard cannot be asked (see getImageWithFallback).
+// consulted only when the OS clipboard cannot be asked (see
+// getImageWithFallback).
 inline std::optional<CanvasImage> &internalImageFallback() {
   static std::optional<CanvasImage> s;
   return s;
@@ -3895,7 +969,8 @@ inline bool &persistOnExit() {
 
 inline bool hasPngSignature(const std::vector<uint8_t> &b) {
   static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-  return b.size() >= sizeof(sig) && std::memcmp(b.data(), sig, sizeof(sig)) == 0;
+  return b.size() >= sizeof(sig) &&
+         std::memcmp(b.data(), sig, sizeof(sig)) == 0;
 }
 
 // True when `img` is a well-formed, non-empty RGBA8 image: positive size and
@@ -3976,14 +1051,14 @@ inline bool buildDibV5(const CanvasImage &img, std::vector<uint8_t> &out) {
   dibPut32(hd + 8, static_cast<uint32_t>(h));    // bV5Height (> 0: bottom-up)
   dibPut16(hd + 12, 1);                          // bV5Planes
   dibPut16(hd + 14, 32);                         // bV5BitCount
-  dibPut32(hd + 16, 3);                          // bV5Compression = BI_BITFIELDS
+  dibPut32(hd + 16, 3); // bV5Compression = BI_BITFIELDS
   dibPut32(hd + 20, static_cast<uint32_t>(pixBytes)); // bV5SizeImage
-  dibPut32(hd + 40, 0x00FF0000u);                // bV5RedMask
-  dibPut32(hd + 44, 0x0000FF00u);                // bV5GreenMask
-  dibPut32(hd + 48, 0x000000FFu);                // bV5BlueMask
-  dibPut32(hd + 52, 0xFF000000u);                // bV5AlphaMask
-  dibPut32(hd + 56, 0x73524742u);                // bV5CSType = LCS_sRGB ('sRGB')
-  dibPut32(hd + 108, 4);                         // bV5Intent = LCS_GM_IMAGES
+  dibPut32(hd + 40, 0x00FF0000u);                     // bV5RedMask
+  dibPut32(hd + 44, 0x0000FF00u);                     // bV5GreenMask
+  dibPut32(hd + 48, 0x000000FFu);                     // bV5BlueMask
+  dibPut32(hd + 52, 0xFF000000u);                     // bV5AlphaMask
+  dibPut32(hd + 56, 0x73524742u); // bV5CSType = LCS_sRGB ('sRGB')
+  dibPut32(hd + 108, 4);          // bV5Intent = LCS_GM_IMAGES
   uint8_t *dst = out.data() + kHdr;
   for (size_t y = 0; y < h; ++y) {
     const uint8_t *src = img.pixels.data() + (h - 1 - y) * w * 4; // flip
@@ -4034,8 +1109,9 @@ inline bool parseDib(const uint8_t *d, size_t size, CanvasImage &out) {
     return false;
   const bool topDown = hRaw < 0;
   const uint64_t w = static_cast<uint64_t>(wRaw);
-  const uint64_t h = topDown ? static_cast<uint64_t>(-static_cast<int64_t>(hRaw))
-                             : static_cast<uint64_t>(hRaw);
+  const uint64_t h = topDown
+                         ? static_cast<uint64_t>(-static_cast<int64_t>(hRaw))
+                         : static_cast<uint64_t>(hRaw);
   if (w > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
       h > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
       w * h * 4 > kMaxImageBytes)
@@ -4324,7 +1400,8 @@ inline ClipStatus osReadImage(CanvasImage &out) {
 inline ClipStatus osHasImage() {
   const UINT pngFmt = pngClipboardFormat();
   if ((pngFmt && IsClipboardFormatAvailable(pngFmt)) ||
-      IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))
+      IsClipboardFormatAvailable(CF_DIBV5) ||
+      IsClipboardFormatAvailable(CF_DIB))
     return ClipStatus::Ok;
   return ClipStatus::None;
 }
@@ -4624,9 +1701,9 @@ class WlClipboard final : public NativeClipboard {
   // wl-copy does). STRING/TEXT are legacy X11 names kept so old clients can
   // still paste; Xwayland bridges them.
   static const std::vector<std::string> &textMimes() {
-    static const std::vector<std::string> m = {
-        "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING",
-        "TEXT"};
+    static const std::vector<std::string> m = {"text/plain;charset=utf-8",
+                                               "text/plain", "UTF8_STRING",
+                                               "STRING", "TEXT"};
     return m;
   }
 
@@ -4641,13 +1718,13 @@ class WlClipboard final : public NativeClipboard {
     bool active = false;
     wl_data_offer *offer = nullptr;
     uint32_t serial = 0;
-    uint32_t action = 0;     // last wl_data_offer.action (copy / none / ...)
-    bool files = false;      // offers text/uri-list
-    bool text = false;       // offers a text type we understand
-    bool latin1 = false;     // the text type is the legacy Latin-1 "STRING"
-    bool accepted = false;   // what we last told the compositor
+    uint32_t action = 0;   // last wl_data_offer.action (copy / none / ...)
+    bool files = false;    // offers text/uri-list
+    bool text = false;     // offers a text type we understand
+    bool latin1 = false;   // the text type is the legacy Latin-1 "STRING"
+    bool accepted = false; // what we last told the compositor
     bool sentOnce = false;
-    std::string mime;        // the type we'd read (offer's own spelling)
+    std::string mime;           // the type we'd read (offer's own spelling)
     float lastX = 0, lastY = 0; // last pointer position (logical)
   };
   // A drop whose data is still arriving.
@@ -4679,9 +1756,9 @@ public:
   void bindManager(wl_registry *registry, uint32_t name, uint32_t version) {
     if (mgr_)
       return;
-    mgr_ = static_cast<wl_data_device_manager *>(wl_registry_bind(
-        registry, name, &wl_data_device_manager_interface,
-        std::min<uint32_t>(version, 3)));
+    mgr_ = static_cast<wl_data_device_manager *>(
+        wl_registry_bind(registry, name, &wl_data_device_manager_interface,
+                         std::min<uint32_t>(version, 3)));
     createDevice();
   }
   void setSeat(wl_seat *seat) {
@@ -4733,7 +1810,8 @@ public:
     selOffer_ = nullptr;
     if (dev_) {
 #ifdef WL_DATA_DEVICE_RELEASE_SINCE_VERSION
-      if (wl_data_device_get_version(dev_) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+      if (wl_data_device_get_version(dev_) >=
+          WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
         wl_data_device_release(dev_);
       else
 #endif
@@ -4769,10 +1847,14 @@ public:
     const auto now = Clock::now();
     long best = -1;
     for (const DropReader &r : readers_) {
-      const auto dl = std::min(r.last + std::chrono::milliseconds(kReadIdleMs),
-                               r.start + std::chrono::milliseconds(kReadTotalMs));
+      const auto dl =
+          std::min(r.last + std::chrono::milliseconds(kReadIdleMs),
+                   r.start + std::chrono::milliseconds(kReadTotalMs));
       const long ms = static_cast<long>(
-          std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count()) + 1);
+          std::max<long long>(
+              0, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now)
+                     .count()) +
+          1);
       if (best < 0 || ms < best)
         best = ms;
     }
@@ -4947,7 +2029,8 @@ private:
         break;
       }
       pollfd p{fds[0], POLLIN, 0};
-      const int r = ::poll(&p, 1, static_cast<int>(std::min<long>(left, kReadIdleMs)));
+      const int r =
+          ::poll(&p, 1, static_cast<int>(std::min<long>(left, kReadIdleMs)));
       if (r < 0 && errno == EINTR)
         continue;
       if (r <= 0) { // timeout (source stalled) or poll error
@@ -4983,7 +2066,8 @@ private:
     std::string r;
     for (const char c : m)
       if (c != ' ')
-        r.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        r.push_back(
+            static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     return r;
   }
   // The offer's own spelling of the best text type, or "" if it has none.
@@ -5264,9 +2348,8 @@ private:
     self->offers_.push_back(std::move(info));
     wl_data_offer_add_listener(o, &offerListener, self);
   }
-  static void devEnter(void *d, wl_data_device *, uint32_t serial,
-                       wl_surface *, wl_fixed_t fx, wl_fixed_t fy,
-                       wl_data_offer *o) {
+  static void devEnter(void *d, wl_data_device *, uint32_t serial, wl_surface *,
+                       wl_fixed_t fx, wl_fixed_t fy, wl_data_offer *o) {
     auto *self = static_cast<WlClipboard *>(d);
     if (!o)
       return;
@@ -5403,7 +2486,7 @@ private:
   static void srcDndFinished(void *, wl_data_source *) {}
   static void srcAction(void *, wl_data_source *, uint32_t) {}
   static constexpr wl_data_source_listener sourceListener = {
-      srcTarget,         srcSend,        srcCancelled,
+      srcTarget,           srcSend,        srcCancelled,
       srcDndDropPerformed, srcDndFinished, srcAction};
 
   wl_display *display_ = nullptr;
@@ -5433,8 +2516,7 @@ bool setText(const std::string &utf8) {
   // Native Wayland clipboard first (focused + recent input event); the tools
   // below are the fallback. See WlClipboard for the trade-offs.
   if (detail::NativeClipboard *nc = detail::nativeClipboard();
-      nc && nc->canWrite() &&
-      nc->writeText(utf8) == detail::ClipStatus::Ok)
+      nc && nc->canWrite() && nc->writeText(utf8) == detail::ClipStatus::Ok)
     return true;
   const auto &t = detail::tools();
   if (t.copyCmd.empty())
@@ -5503,7 +2585,8 @@ void setPersistOnExit(bool enable) { detail::persistOnExit() = enable; }
 
 void setTextWithFallback(const std::string &s) {
   internalFallback() = s;
-  internalImageFallback().reset(); // most recent copy wins: text replaces an image
+  internalImageFallback()
+      .reset(); // most recent copy wins: text replaces an image
   setText(s);
 }
 
@@ -5944,7 +3027,8 @@ inline bool checkEncodable(const ImageBuffer &img, bool jpeg,
 
 // Per-platform codecs (defined below in the Windows / Linux branches). The
 // public functions have already validated their arguments.
-// Decodes `data` (already probed and validated) into the memory `alloc` returns.
+// Decodes `data` (already probed and validated) into the memory `alloc`
+// returns.
 inline bool decodeBackendInto(const uint8_t *data, size_t size,
                               const ImageInfo &info, bool to8bit,
                               const ImageAllocFn &alloc, std::string *err);
@@ -6100,15 +3184,15 @@ std::optional<ImageBuffer> decodeFileBuffer(const std::string &path,
   return out;
 }
 
-// ---- The 8-bit API: thin wrappers over decodeFileInto -------------------------
-// decodeFile / decodeMemory used to be two more decoders per platform (WIC on
-// Windows; libpng + libjpeg, chosen by file EXTENSION, on Linux). They are now
-// wrappers: decodeFileInto / decodeMemoryInto decode (so every check those make
-// applies: the format comes from the content, a truncated PNG or one with a bad
-// chunk CRC is refused), straight into the CanvasImage's own pixels, with
-// DecodeOptions::to8bit so a 16-bit PNG is narrowed to the nearest byte,
-// (v + 128) / 257, the rule convertImage uses (the old Linux decoder cut the low
-// byte off; WIC rounded).
+// ---- The 8-bit API: thin wrappers over decodeFileInto
+// ------------------------- decodeFile / decodeMemory used to be two more
+// decoders per platform (WIC on Windows; libpng + libjpeg, chosen by file
+// EXTENSION, on Linux). They are now wrappers: decodeFileInto /
+// decodeMemoryInto decode (so every check those make applies: the format comes
+// from the content, a truncated PNG or one with a bad chunk CRC is refused),
+// straight into the CanvasImage's own pixels, with DecodeOptions::to8bit so a
+// 16-bit PNG is narrowed to the nearest byte, (v + 128) / 257, the rule
+// convertImage uses (the old Linux decoder cut the low byte off; WIC rounded).
 namespace codec_detail {
 // Decodes into a CanvasImage (always RGBA8: the caller asked for to8bit).
 template <class Run>
@@ -6302,7 +3386,8 @@ inline bool decodeBackendInto(const uint8_t *data, size_t size,
   const bool narrow = wide && to8bit;
   const PixelFormat outFmt =
       (wide && !narrow) ? PixelFormat::RGBA16_UNORM : PixelFormat::RGBA8_UNORM;
-  const uint64_t outRow = static_cast<uint64_t>(info.width) * bytesPerPixel(outFmt);
+  const uint64_t outRow =
+      static_cast<uint64_t>(info.width) * bytesPerPixel(outFmt);
   const uint64_t outBytes = outRow * info.height;
   if (outRow > 0xFFFFFFFFull || outBytes > std::numeric_limits<size_t>::max())
     return fail("WIC: image too large");
@@ -6391,7 +3476,8 @@ inline bool decodeBackendInto(const uint8_t *data, size_t size,
       return fail("WIC: CopyPixels failed");
     for (UINT r = 0; r < n; ++r) {
       const uint16_t *s = &band[static_cast<size_t>(r) * w * srcSamples];
-      std::byte *d = dst + static_cast<size_t>(y0 + r) * static_cast<size_t>(outRow);
+      std::byte *d =
+          dst + static_cast<size_t>(y0 + r) * static_cast<size_t>(outRow);
       if (narrow && !gray16) {
         uint8_t *d8 = reinterpret_cast<uint8_t *>(d);
         for (size_t i = 0, e = static_cast<size_t>(w) * 4; i < e; ++i)
@@ -6633,18 +3719,19 @@ inline std::string pngMessage(const PngDiag &d, const char *fallback) {
                       : std::string(fallback);
 }
 
-// libpng can narrow 16 -> 8 bits while reading (png_set_scale_16, libpng >= 1.5.4).
-// LITEUI_NO_PNG_SCALE16 turns that off, which makes decodeBackendInto narrow after
-// the read instead (the tests use it to check that path).
+// libpng can narrow 16 -> 8 bits while reading (png_set_scale_16, libpng
+// >= 1.5.4). LITEUI_NO_PNG_SCALE16 turns that off, which makes
+// decodeBackendInto narrow after the read instead (the tests use it to check
+// that path).
 #if defined(PNG_READ_SCALE_16_TO_8_SUPPORTED) && !defined(LITEUI_NO_PNG_SCALE16)
 #define LITEUI_HAS_PNG_SCALE16 1
 #endif
 
 // PNG -> the caller's memory (see decodeMemoryInto). 16-bit files stay 16-bit
-// (RGBA16_UNORM) unless `to8bit` is set, in which case libpng narrows them while
-// it reads (png_set_scale_16, the same (v + 128) / 257 as convertImage) and the
-// delivered format is RGBA8_UNORM; everything else is delivered as RGBA8. `info`
-// is the already-probed header.
+// (RGBA16_UNORM) unless `to8bit` is set, in which case libpng narrows them
+// while it reads (png_set_scale_16, the same (v + 128) / 257 as convertImage)
+// and the delivered format is RGBA8_UNORM; everything else is delivered as
+// RGBA8. `info` is the already-probed header.
 inline bool decodePngInto(const uint8_t *data, size_t size,
                           const ImageInfo &info, bool to8bit,
                           const ImageAllocFn &alloc, std::string *err) {
@@ -6690,8 +3777,8 @@ inline bool decodePngInto(const uint8_t *data, size_t size,
     narrowedByPng = true;
   }
 #endif
-  const bool wide = info.bufferFormat() == PixelFormat::RGBA16_UNORM &&
-                    !narrowedByPng;
+  const bool wide =
+      info.bufferFormat() == PixelFormat::RGBA16_UNORM && !narrowedByPng;
   const PixelFormat fmt =
       wide ? PixelFormat::RGBA16_UNORM : PixelFormat::RGBA8_UNORM;
 
@@ -6729,7 +3816,8 @@ inline bool decodePngInto(const uint8_t *data, size_t size,
     }
     rows.resize(h);
     for (png_uint_32 y = 0; y < h; ++y)
-      rows[y] = reinterpret_cast<png_bytep>(dst + static_cast<size_t>(y) * w * bpp);
+      rows[y] =
+          reinterpret_cast<png_bytep>(dst + static_cast<size_t>(y) * w * bpp);
     png_read_image(png, rows.data());
   }
   png_destroy_read_struct(&png, &pinfo, nullptr);
@@ -6744,7 +3832,8 @@ inline bool decodePngInto(const uint8_t *data, size_t size,
     // as byte assembly + memcpy, so it is right on either endianness.
     const size_t samples = static_cast<size_t>(w) * 4;
     for (png_uint_32 y = 0; y < h; ++y) {
-      uint8_t *p = reinterpret_cast<uint8_t *>(dst + static_cast<size_t>(y) * w * bpp);
+      uint8_t *p =
+          reinterpret_cast<uint8_t *>(dst + static_cast<size_t>(y) * w * bpp);
       for (size_t i = 0; i < samples; ++i, p += 2) {
         const uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]);
         std::memcpy(p, &v, 2);
@@ -8976,7 +6065,8 @@ size_t caretIndexForX(const std::string &text, const TextStyle &style,
 #endif
 } // namespace liteui_text
 
-// ---------------- Canvas 2D context: Direct2D (Windows) / OpenGL ES 3.0 (Linux) ----
+// ---------------- Canvas 2D context: Direct2D (Windows) / OpenGL ES 3.0
+// (Linux) ----
 //
 // Two complete, independent definitions of CanvasContext follow (one per
 // platform), each exposing the identical public method surface described
@@ -8987,8 +6077,8 @@ size_t caretIndexForX(const std::string &text, const TextStyle &style,
 // The window's GPU copies of the app's Textures (see CanvasTexture): one
 // ID2D1Bitmap1 each, on the window's device context, kept current by
 // CopyFromMemory of just the changed rectangles. Dropped (not rebuilt) when
-// the device goes away; the next draw recreates each from the CanvasTexture's CPU
-// copy. UI thread only.
+// the device goes away; the next draw recreates each from the CanvasTexture's
+// CPU copy. UI thread only.
 class D2DTextureCache {
 public:
   struct Bmp {
@@ -9003,9 +6093,10 @@ public:
     });
     auto *e = table_.sync(
         t,
-        [dc](const CanvasTexture &tx, const CanvasTexture::Patch &full, Bmp &out) {
-          // RGBA premultiplied is what the CanvasTexture stores, so try it first
-          // (no per-pixel work); fall back to BGRA with a swizzle.
+        [dc](const CanvasTexture &tx, const CanvasTexture::Patch &full,
+             Bmp &out) {
+          // RGBA premultiplied is what the CanvasTexture stores, so try it
+          // first (no per-pixel work); fall back to BGRA with a swizzle.
           for (int attempt = 0; attempt < 2; ++attempt) {
             const bool bgra = attempt == 1;
             std::vector<uint8_t> sw;
@@ -9042,10 +6133,9 @@ public:
             sw = swizzled(p.px);
             data = sw.data();
           }
-          const D2D1_RECT_U r =
-              D2D1::RectU(static_cast<UINT32>(p.x), static_cast<UINT32>(p.y),
-                          static_cast<UINT32>(p.x + p.w),
-                          static_cast<UINT32>(p.y + p.h));
+          const D2D1_RECT_U r = D2D1::RectU(
+              static_cast<UINT32>(p.x), static_cast<UINT32>(p.y),
+              static_cast<UINT32>(p.x + p.w), static_cast<UINT32>(p.y + p.h));
           b.bmp->CopyFromMemory(&r, data, static_cast<UINT32>(p.w) * 4);
         });
     return e ? e->handle.bmp : nullptr;
@@ -9544,7 +6634,8 @@ public:
   }
 
   // ---- app-owned textures ----
-  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx, float dy) {
+  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx,
+                   float dy) {
     if (t)
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy,
@@ -9702,9 +6793,9 @@ public:
     // dx/dy and the image size are raw DEVICE pixels; the context works in
     // DIPs, so divide by the pixel ratio for a 1:1 texel-to-pixel blit.
     const float k = 1.0f / devicePixelRatio();
-    D2D1_RECT_F dst = D2D1::RectF(dx * k, dy * k,
-                                  (dx + static_cast<float>(img.width)) * k,
-                                  (dy + static_cast<float>(img.height)) * k);
+    D2D1_RECT_F dst =
+        D2D1::RectF(dx * k, dy * k, (dx + static_cast<float>(img.width)) * k,
+                    (dy + static_cast<float>(img.height)) * k);
     rt_->DrawBitmap(bmp, dst, 1.0f,
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     bmp->Release();
@@ -10167,9 +7258,9 @@ private:
 
 // ---------------- Canvas 2D context: OpenGL ES 3.0 (Linux) ----------------
 //
-// Compiled on Linux, where it is the only Canvas backend. Every Canvas node renders into its
-// own GPU texture through an FBO; nothing is rasterized on the CPU and no
-// pixels are uploaded. Work in progress — see the status list in
+// Compiled on Linux, where it is the only Canvas backend. Every Canvas node
+// renders into its own GPU texture through an FBO; nothing is rasterized on the
+// CPU and no pixels are uploaded. Work in progress — see the status list in
 // liteui_canvas_gl::Renderer's comment. Operations that are not implemented
 // yet print a one-time warning to stderr and draw nothing; they never
 // silently pretend to work.
@@ -10213,10 +7304,11 @@ inline void buildRamp(const CanvasGradient &g, uint8_t *out) {
   std::vector<CanvasGradientStop> s = g.stops;
   for (auto &st : s)
     st.offset = std::clamp(st.offset, 0.0f, 1.0f);
-  std::stable_sort(s.begin(), s.end(),
-                   [](const CanvasGradientStop &a, const CanvasGradientStop &b) {
-                     return a.offset < b.offset;
-                   });
+  std::stable_sort(
+      s.begin(), s.end(),
+      [](const CanvasGradientStop &a, const CanvasGradientStop &b) {
+        return a.offset < b.offset;
+      });
   for (int i = 0; i < kRampSize; ++i) {
     float t = static_cast<float>(i) / (kRampSize - 1);
     float c[4] = {0, 0, 0, 0};
@@ -10424,7 +7516,8 @@ struct ShelfPacker {
 inline bool rasterizeText(const std::string &text, const TextStyle &ts,
                           float scale, const Color *bake, RasterText &out) {
   constexpr int kPad = 2, kMaxDim = 1024;
-  cairo_surface_t *probeSurf = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+  cairo_surface_t *probeSurf =
+      cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
   cairo_t *probe = cairo_create(probeSurf);
   cairo_scale(probe, scale, scale);
   PangoLayout *layout = liteui_text::makeLayout(
@@ -10795,7 +7888,8 @@ public:
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, colorAtlasSize_, colorAtlasSize_);
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, colorAtlasSize_,
+                     colorAtlasSize_);
       glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex3));
       glActiveTexture(GL_TEXTURE1);
       glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
@@ -10809,7 +7903,7 @@ public:
     // creating/configuring them touches no binding, so nothing to save here.
     glGenSamplers(3, samplers_);
     for (int i = 0; i < 3; ++i) {
-      const GLint minF = i == 0 ? GL_LINEAR
+      const GLint minF = i == 0   ? GL_LINEAR
                          : i == 1 ? GL_NEAREST
                                   : GL_LINEAR_MIPMAP_LINEAR;
       const GLint magF = i == 1 ? GL_NEAREST : GL_LINEAR;
@@ -10888,7 +7982,8 @@ public:
     packer_.reset();
     cpacker_.reset();
     // The context is gone with every texture in it: forget them without
-    // touching GL; the next draw rebuilds each from the CanvasTexture's CPU copy.
+    // touching GL; the next draw rebuilds each from the CanvasTexture's CPU
+    // copy.
     textures_.clear([](GlTex &) {});
   }
 
@@ -10956,8 +8051,8 @@ public:
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                            tex, 0);
     c.canvasFbo = fbo;
-    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
-              GL_FRAMEBUFFER_COMPLETE;
+    bool ok =
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 
     bool msaa = false;
     if (ok && samples >= 2) {
@@ -10976,8 +8071,7 @@ public:
                                 GL_RENDERBUFFER, mcolor);
       glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
                                 GL_RENDERBUFFER, mds);
-      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
-          GL_FRAMEBUFFER_COMPLETE) {
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
         c.canvasMsaaFbo = mfbo;
         c.canvasMsaaColorRb = mcolor;
         c.canvasDsRb = mds;
@@ -11141,10 +8235,9 @@ public:
     glUseProgram(static_cast<GLuint>(saved_.program));
     glBindVertexArray(static_cast<GLuint>(saved_.vao));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved_.arrayBuf));
-    glBlendFuncSeparate(static_cast<GLenum>(saved_.srcRgb),
-                        static_cast<GLenum>(saved_.dstRgb),
-                        static_cast<GLenum>(saved_.srcA),
-                        static_cast<GLenum>(saved_.dstA));
+    glBlendFuncSeparate(
+        static_cast<GLenum>(saved_.srcRgb), static_cast<GLenum>(saved_.dstRgb),
+        static_cast<GLenum>(saved_.srcA), static_cast<GLenum>(saved_.dstA));
     glClearColor(saved_.clear[0], saved_.clear[1], saved_.clear[2],
                  saved_.clear[3]);
     if (saved_.blend)
@@ -11347,7 +8440,8 @@ public:
     bool changed = false;
     auto *e = textures_.sync(
         t,
-        [this](const CanvasTexture &tx, const CanvasTexture::Patch &full, GlTex &out) {
+        [this](const CanvasTexture &tx, const CanvasTexture::Patch &full,
+               GlTex &out) {
           flush(); // binding a texture below must not affect queued draws
           GLuint g = 0;
           glGenTextures(1, &g);
@@ -11509,8 +8603,8 @@ public:
       }
       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
       glActiveTexture(GL_TEXTURE0);
-      const float inv = 1.0f / static_cast<float>(rt.color ? colorAtlasSize_
-                                                           : atlasSize_);
+      const float inv =
+          1.0f / static_cast<float>(rt.color ? colorAtlasSize_ : atlasSize_);
       e.u0 = x * inv;
       e.v0 = y * inv;
       e.u1 = (x + rt.w) * inv;
@@ -11696,8 +8790,9 @@ private:
   PaintKind paintKind_ = PaintKind::None;
   GLuint tex_ = 0;
   liteui_canvas_sampling::ImageFilter filter_ =
-      liteui_canvas_sampling::ImageFilter::Linear; // of the current Texture paint
-  GLuint samplers_[3] = {0, 0, 0}; // indexed by ImageFilter
+      liteui_canvas_sampling::ImageFilter::Linear; // of the current Texture
+                                                   // paint
+  GLuint samplers_[3] = {0, 0, 0};                 // indexed by ImageFilter
   CanvasGradient grad_;
   float inv_[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   std::vector<uint8_t> rampBuf_, upBuf_;
@@ -11750,10 +8845,9 @@ public:
   // plain pixel context it always was. getImageData/putImageData address raw
   // device pixels, as in HTML canvas.
   GlCanvasContext(Gl &gl, float width, float height,
-                    const View::Computed *imageCacheOwner = nullptr,
-                    float dpr = 1.0f)
-      : gl_(gl),
-        width_(dpr == 1.0f ? width : std::ceil(width * dpr - 0.001f)),
+                  const View::Computed *imageCacheOwner = nullptr,
+                  float dpr = 1.0f)
+      : gl_(gl), width_(dpr == 1.0f ? width : std::ceil(width * dpr - 0.001f)),
         height_(dpr == 1.0f ? height : std::ceil(height * dpr - 0.001f)),
         imageCacheOwner_(imageCacheOwner) {
     logicalW_ = width;
@@ -12010,7 +9104,8 @@ public:
   // transform). Clips nest up to 15 deep; restore() undoes them.
   void clip(FillRule rule = FillRule::NonZero) {
     if (clipLevel_ >= 15) {
-      warnOnce("clip(): more than 15 nested clips; the extra clips are ignored");
+      warnOnce(
+          "clip(): more than 15 nested clips; the extra clips are ignored");
       return;
     }
     std::vector<liteui_canvas_gl::Vertex> fan;
@@ -12089,13 +9184,14 @@ public:
               static_cast<float>(img.height), dx, dy, dw, dh);
   }
   // Draws the (sx,sy,sw,sh) part of `img` into (dx,dy,dw,dh), filtered as
-  // setImageSampling() says (bilinear by default), through the CTM, clip, globalAlpha and composite operation.
-  // Like the HTML spec and the Windows backend (and unlike the Cairo one),
-  // the source rectangle really crops: it is first clipped to the image and
-  // the destination shrinks in proportion. The image lives in a GPU texture
-  // cached on the canvas node (same identity heuristic as the other
-  // backends: same pixel buffer address, size and dimensions — mutating
-  // pixels in place without changing the buffer is not noticed).
+  // setImageSampling() says (bilinear by default), through the CTM, clip,
+  // globalAlpha and composite operation. Like the HTML spec and the Windows
+  // backend (and unlike the Cairo one), the source rectangle really crops: it
+  // is first clipped to the image and the destination shrinks in proportion.
+  // The image lives in a GPU texture cached on the canvas node (same identity
+  // heuristic as the other backends: same pixel buffer address, size and
+  // dimensions — mutating pixels in place without changing the buffer is not
+  // noticed).
   void drawImage(const CanvasImage &img, float sx, float sy, float sw, float sh,
                  float dx, float dy, float dw, float dh) {
     if (img.width <= 0 || img.height <= 0 || sw <= 0 || sh <= 0 || dw == 0 ||
@@ -12122,11 +9218,12 @@ public:
     gl_.setPaintTexture(tex, filter);
     emitTexQuad(ctm_, dx + (cx0 - sx) * rx, dy + (cy0 - sy) * ry,
                 (cx1 - cx0) * rx, (cy1 - cy0) * ry, cx0 / iw, cy0 / ih,
-                cx1 / iw, cy1 / ih, {globalAlpha_, globalAlpha_, globalAlpha_,
-                                     globalAlpha_});
+                cx1 / iw, cy1 / ih,
+                {globalAlpha_, globalAlpha_, globalAlpha_, globalAlpha_});
   }
 
-  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx, float dy) {
+  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx,
+                   float dy) {
     if (t)
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy,
@@ -12139,10 +9236,11 @@ public:
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy, dw, dh);
   }
-  // Draws the (sx,sy,sw,sh) part of an app-owned CanvasTexture into (dx,dy,dw,dh):
-  // the same geometry, cropping, filtering, clip, alpha and compositing as
-  // drawImage(), but the GPU texture is the CanvasTexture's own, updated in place by
-  // rectangle (see Renderer::textureFor) instead of cached by pixel address.
+  // Draws the (sx,sy,sw,sh) part of an app-owned CanvasTexture into
+  // (dx,dy,dw,dh): the same geometry, cropping, filtering, clip, alpha and
+  // compositing as drawImage(), but the GPU texture is the CanvasTexture's own,
+  // updated in place by rectangle (see Renderer::textureFor) instead of cached
+  // by pixel address.
   void drawTexture(const std::shared_ptr<CanvasTexture> &t, float sx, float sy,
                    float sw, float sh, float dx, float dy, float dw, float dh) {
     if (!t || !t->valid() || sw <= 0 || sh <= 0 || dw == 0 || dh == 0)
@@ -12169,8 +9267,8 @@ public:
     gl_.setPaintTexture(tex, filter);
     emitTexQuad(ctm_, dx + (cx0 - sx) * rx, dy + (cy0 - sy) * ry,
                 (cx1 - cx0) * rx, (cy1 - cy0) * ry, cx0 / iw, cy0 / ih,
-                cx1 / iw, cy1 / ih, {globalAlpha_, globalAlpha_, globalAlpha_,
-                                     globalAlpha_});
+                cx1 / iw, cy1 / ih,
+                {globalAlpha_, globalAlpha_, globalAlpha_, globalAlpha_});
   }
 
   // Reads the canvas's finished pixels back from the GPU (the only place
@@ -12199,10 +9297,9 @@ public:
     for (int row = 0; row < rh; ++row) {
       for (int col = 0; col < rw; ++col) {
         const uint8_t *p = &px[(static_cast<size_t>(row) * rw + col) * 4];
-        uint8_t *d = out.pixels.data() +
-                     ((static_cast<size_t>(y0 + row - iy)) * iw +
-                      (x0 + col - ix)) *
-                         4;
+        uint8_t *d =
+            out.pixels.data() +
+            ((static_cast<size_t>(y0 + row - iy)) * iw + (x0 + col - ix)) * 4;
         int a = p[3];
         d[0] = a ? static_cast<uint8_t>(std::min(255, p[0] * 255 / a)) : 0;
         d[1] = a ? static_cast<uint8_t>(std::min(255, p[1] * 255 / a)) : 0;
@@ -12222,13 +9319,15 @@ public:
       return;
     GLuint tex = gl_.uploadImage(img);
     if (!tex) {
-      warnOnce("putImageData(): the image is larger than the GPU supports; nothing drawn");
+      warnOnce("putImageData(): the image is larger than the GPU supports; "
+               "nothing drawn");
       return;
     }
     gl_.deferDelete(tex);
     gl_.setMode(Mode::Off, 0); // ignore the clip
     gl_.setBlend(CompositeOp::Copy);
-    gl_.setPaintTexture(tex, liteui_canvas_sampling::ImageFilter::Nearest); // 1:1 blit
+    gl_.setPaintTexture(
+        tex, liteui_canvas_sampling::ImageFilter::Nearest); // 1:1 blit
     emitTexQuad(Mat{}, std::round(dx), std::round(dy),
                 static_cast<float>(img.width), static_cast<float>(img.height),
                 0, 0, 1, 1, {1, 1, 1, 1});
@@ -12241,9 +9340,8 @@ private:
     float a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
     // this * o: o is applied first, then this.
     Mat mul(const Mat &o) const {
-      return {a * o.a + c * o.b,       b * o.a + d * o.b,
-              a * o.c + c * o.d,       b * o.c + d * o.d,
-              a * o.e + c * o.f + e,   b * o.e + d * o.f + f};
+      return {a * o.a + c * o.b, b * o.a + d * o.b,     a * o.c + c * o.d,
+              b * o.c + d * o.d, a * o.e + c * o.f + e, b * o.e + d * o.f + f};
     }
     void apply(float x, float y, float &ox, float &oy) const {
       ox = a * x + c * y + e;
@@ -12337,13 +9435,15 @@ private:
   // cache on, the texture is retired after this pass.
   GLuint imageTexture(const CanvasImage &img) {
     const View::Computed *o = imageCacheOwner_;
-    if (o && o->cachedImageTexture && o->cachedImagePixels == img.pixels.data() &&
+    if (o && o->cachedImageTexture &&
+        o->cachedImagePixels == img.pixels.data() &&
         o->cachedImagePixelsSize == img.pixels.size() &&
         o->cachedImageW == img.width && o->cachedImageH == img.height)
       return o->cachedImageTexture;
     GLuint t = gl_.uploadImage(img);
     if (!t) {
-      warnOnce("drawImage(): the image is larger than the GPU supports; nothing drawn");
+      warnOnce("drawImage(): the image is larger than the GPU supports; "
+               "nothing drawn");
       return 0;
     }
     if (o) {
@@ -12389,10 +9489,11 @@ private:
     m.apply(x, y + h, px[3], py[3]);
     const float us[4] = {u0, u1, u1, u0}, vs[4] = {v0, v0, v1, v1};
     auto V = [&](int i) {
-      return liteui_canvas_gl::Vertex{px[i], py[i], c.r, c.g, c.b, c.a,
-                                      us[i],  vs[i]};
+      return liteui_canvas_gl::Vertex{px[i], py[i], c.r,   c.g,
+                                      c.b,   c.a,   us[i], vs[i]};
     };
-    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2), V(0), V(2), V(3)};
+    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2),
+                                             V(0), V(2), V(3)};
     gl_.draw(tri, 6);
   }
 
@@ -12407,7 +9508,8 @@ private:
     auto V = [&](int i) {
       return liteui_canvas_gl::Vertex{px[i], py[i], c.r, c.g, c.b, c.a};
     };
-    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2), V(0), V(2), V(3)};
+    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2),
+                                             V(0), V(2), V(3)};
     gl_.draw(tri, 6);
   }
 
@@ -12444,9 +9546,7 @@ private:
   };
 
   // Colour drawing that respects the current clip.
-  void prepareNormal() {
-    gl_.setMode(Mode::ClipTest, clipLevel_);
-  }
+  void prepareNormal() { gl_.setMode(Mode::ClipTest, clipLevel_); }
   bool hasShadow() const {
     return shadowColor_.a > 0 && (shadowOffsetX_ != 0 || shadowOffsetY_ != 0);
   }
@@ -12457,12 +9557,10 @@ private:
 
   void emitDeviceQuad(const Bounds &b, Rgba c) {
     using V = liteui_canvas_gl::Vertex;
-    const V q[6] = {{b.x0, b.y0, c.r, c.g, c.b, c.a},
-                    {b.x1, b.y0, c.r, c.g, c.b, c.a},
-                    {b.x1, b.y1, c.r, c.g, c.b, c.a},
-                    {b.x0, b.y0, c.r, c.g, c.b, c.a},
-                    {b.x1, b.y1, c.r, c.g, c.b, c.a},
-                    {b.x0, b.y1, c.r, c.g, c.b, c.a}};
+    const V q[6] = {
+        {b.x0, b.y0, c.r, c.g, c.b, c.a}, {b.x1, b.y0, c.r, c.g, c.b, c.a},
+        {b.x1, b.y1, c.r, c.g, c.b, c.a}, {b.x0, b.y0, c.r, c.g, c.b, c.a},
+        {b.x1, b.y1, c.r, c.g, c.b, c.a}, {b.x0, b.y1, c.r, c.g, c.b, c.a}};
     gl_.draw(q, 6);
   }
 
@@ -12743,8 +9841,8 @@ private:
   // `pat` (even entry count, positive total), starting dashOffset_ into the
   // pattern. A zero-length "on" entry yields a single-point piece, which
   // strokePolyline turns into a dot for round/square caps.
-  void dashContour(const Contour &c, const std::vector<float> &pat,
-                   float total, std::vector<Contour> &out) const {
+  void dashContour(const Contour &c, const std::vector<float> &pat, float total,
+                   std::vector<Contour> &out) const {
     std::vector<Pt> P = c.pts;
     if (c.closed && !P.empty())
       P.push_back(P.front());
@@ -12907,14 +10005,13 @@ private:
   std::string textKey(const std::string &text, const TextStyle &ts,
                       float scale) const {
     char head[160];
-    std::snprintf(head, sizeof(head), "|%g|%d|%d|%d%d|%g|%g|%g|",
-                  static_cast<double>(resolveStatic(ts.fontSize)),
-                  static_cast<int>(resolveStatic(ts.fontWeight)),
-                  static_cast<int>(resolveStatic(ts.fontStyle)),
-                  ts.underline ? 1 : 0, ts.strikethrough ? 1 : 0,
-                  static_cast<double>(ts.letterSpacing),
-                  static_cast<double>(ts.lineHeight),
-                  static_cast<double>(scale));
+    std::snprintf(
+        head, sizeof(head), "|%g|%d|%d|%d%d|%g|%g|%g|",
+        static_cast<double>(resolveStatic(ts.fontSize)),
+        static_cast<int>(resolveStatic(ts.fontWeight)),
+        static_cast<int>(resolveStatic(ts.fontStyle)), ts.underline ? 1 : 0,
+        ts.strikethrough ? 1 : 0, static_cast<double>(ts.letterSpacing),
+        static_cast<double>(ts.lineHeight), static_cast<double>(scale));
     return ts.fontFamily + head + text;
   }
 
@@ -12943,10 +10040,11 @@ private:
     liteui_canvas_gl::TextEntry e;
     if (!gl_.findText(key, e)) {
       liteui_canvas_gl::RasterText rt;
-      if (!Gl::rasterizeText(
-              text, ts, s, bake ? &fillPaint_.color : nullptr, rt) ||
+      if (!Gl::rasterizeText(text, ts, s, bake ? &fillPaint_.color : nullptr,
+                             rt) ||
           !gl_.addText(key, rt, e)) {
-        warnOnce("fillText(): the text is too large for the glyph atlas; nothing drawn");
+        warnOnce("fillText(): the text is too large for the glyph atlas; "
+                 "nothing drawn");
         return;
       }
     }
@@ -12965,7 +10063,8 @@ private:
     prepareNormal();
     gl_.setBlend(composite_);
     const float qx = bx + e.offX, qy = by + e.offY;
-    const float qw = static_cast<float>(e.w) / s, qh = static_cast<float>(e.h) / s;
+    const float qw = static_cast<float>(e.w) / s,
+                qh = static_cast<float>(e.h) / s;
     if (hasShadow()) {
       gl_.setMask(e.color ? 3 : 1); // the glyph's silhouette, in shadow colour
       gl_.setPaintSolid();
@@ -12991,9 +10090,9 @@ private:
                          float y) {
     std::vector<liteui_canvas_gl::OutlineContour> oc;
     liteui_canvas_gl::TextBox box;
-    if (!Gl::outlineText(text, ts, 0.1f / scaleFactor(), oc,
-                                       box)) {
-      warnOnce("strokeText(): the glyph outlines could not be obtained; nothing drawn");
+    if (!Gl::outlineText(text, ts, 0.1f / scaleFactor(), oc, box)) {
+      warnOnce("strokeText(): the glyph outlines could not be obtained; "
+               "nothing drawn");
       return;
     }
     float bx, by;
@@ -13023,9 +10122,7 @@ private:
       if (s == what)
         return;
     seen.emplace_back(what);
-    fprintf(stderr,
-            "liteui [canvas GL]: %s\n",
-            what);
+    fprintf(stderr, "liteui [canvas GL]: %s\n", what);
   }
 
   Gl &gl_;
@@ -13033,8 +10130,9 @@ private:
   const View::Computed *imageCacheOwner_;
 
   Mat ctm_;
-  Mat base_;                           // device scale; identity at dpr == 1
-  float logicalW_ = 0, logicalH_ = 0; // width()/height(); width_/height_ are device px
+  Mat base_; // device scale; identity at dpr == 1
+  float logicalW_ = 0,
+        logicalH_ = 0; // width()/height(); width_/height_ are device px
   float dpr_ = 1.0f;
   Paint fillPaint_ = Paint::solid(Color{0, 0, 0, 255});
   Paint strokePaint_ = Paint::solid(Color{0, 0, 0, 255});
@@ -13840,8 +10938,9 @@ public:
     e.coalesced = {};
 
     Scratch chain(*this);
-    chainAt(e.windowX, e.windowY,
-            [btn](const View &v) { return wantsPress(v, btn); }, chain.v);
+    chainAt(
+        e.windowX, e.windowY,
+        [btn](const View &v) { return wantsPress(v, btn); }, chain.v);
     View *target = chain.v.empty() ? nullptr : chain.v.front();
     st.pressed[i] = target;
 
@@ -13905,12 +11004,14 @@ public:
       if (st.captured)
         chain.v = st.captureChain;
       else
-        chainAt(e.windowX, e.windowY,
-                [](const View &v) {
-                  return (bool)v.onPointerMove && !isDisabled(v);
-                },
-                chain.v);
-      ran |= bubble(chain.v, e, &View::onPointerMove, gen, st.captured != nullptr);
+        chainAt(
+            e.windowX, e.windowY,
+            [](const View &v) {
+              return (bool)v.onPointerMove && !isDisabled(v);
+            },
+            chain.v);
+      ran |=
+          bubble(chain.v, e, &View::onPointerMove, gen, st.captured != nullptr);
     }
     if (gen != generation_)
       return poll ? poll() : false;
@@ -13955,11 +11056,10 @@ public:
       if (viaCapture)
         chain.v = st.captureChain;
       else
-        chainAt(e.windowX, e.windowY,
-                [](const View &v) {
-                  return (bool)v.onPointerUp && !isDisabled(v);
-                },
-                chain.v);
+        chainAt(
+            e.windowX, e.windowY,
+            [](const View &v) { return (bool)v.onPointerUp && !isDisabled(v); },
+            chain.v);
       bubble(chain.v, e, &View::onPointerUp, gen, viaCapture);
     }
     if (gen != generation_)
@@ -13974,8 +11074,9 @@ public:
     st.pressed[i] = nullptr;
     if (pressedTarget) {
       Scratch chain(*this);
-      chainAt(e.windowX, e.windowY,
-              [btn](const View &v) { return wantsPress(v, btn); }, chain.v);
+      chainAt(
+          e.windowX, e.windowY,
+          [btn](const View &v) { return wantsPress(v, btn); }, chain.v);
       if (!chain.v.empty() && chain.v.front() == pressedTarget) {
         e.clickCount = countClick(pressedTarget, e);
         dispatchClick(chain.v, e, gen);
@@ -14049,8 +11150,9 @@ public:
     bool ran = false;
     Scratch chain(*this);
     // Wheel handlers don't care whether a view is disabled.
-    chainAt(e.windowX, e.windowY, [](const View &v) { return (bool)v.onWheel; },
-            chain.v);
+    chainAt(
+        e.windowX, e.windowY, [](const View &v) { return (bool)v.onWheel; },
+        chain.v);
     for (View *v : chain.v) {
       e.x = e.windowX - v->computed.x;
       e.y = e.windowY - v->computed.y;
@@ -14091,9 +11193,10 @@ public:
 
   // Refreshes every view's hover flag from the pointer position (clip-aware,
   // so a view scrolled out of view is never hovered) and fires
-  // onPointerEnter/Leave. Returns whether any flag flipped. *needPoll is set when a handler may have changed app
-  // state, so the caller should pollAndRelayout(). Call it for the mouse and
-  // for a hovering pen; a finger has no hover.
+  // onPointerEnter/Leave. Returns whether any flag flipped. *needPoll is set
+  // when a handler may have changed app state, so the caller should
+  // pollAndRelayout(). Call it for the mouse and for a hovering pen; a finger
+  // has no hover.
   bool hover(PointerEvent e, bool *needPoll) {
     if (!root)
       return false;
@@ -14113,9 +11216,9 @@ public:
     if (!root)
       return nullptr;
     Scratch chain(*this);
-    chainAt(x, y,
-            [](const View &v) { return (bool)v.onDrop && !isDisabled(v); },
-            chain.v);
+    chainAt(
+        x, y, [](const View &v) { return (bool)v.onDrop && !isDisabled(v); },
+        chain.v);
     return chain.v.empty() ? nullptr : chain.v.front();
   }
   // Bumped by invalidate(): a raw View* saved before a bump may be dangling.
@@ -14140,8 +11243,8 @@ private:
     uint8_t held = 0;     // buttons physically held (buttonBit)
     uint8_t downMask = 0; // buttons whose press this router handled
     View *pressed[3] = {nullptr, nullptr, nullptr}; // click pairing, per button
-    View *captured = nullptr;          // pointer-capture target
-    std::vector<View *> captureChain;  // captured first, then tree ancestors
+    View *captured = nullptr;                       // pointer-capture target
+    std::vector<View *> captureChain; // captured first, then tree ancestors
     float lastX = 0, lastY = 0;
     KeyModifiers lastMods;
   };
@@ -14200,7 +11303,8 @@ private:
     return resolveDynamic(v.disabled, v.computed.resolvedDisabled);
   }
 
-  // ---- Which views care about a button ---------------------------------------
+  // ---- Which views care about a button
+  // ---------------------------------------
   static bool hasClickFamily(const View &v, MouseButton b) {
     switch (b) {
     case MouseButton::Left:
@@ -14221,10 +11325,11 @@ private:
     return (bool)v.onPointerDown || hasClickFamily(v, b);
   }
 
-  // ---- Chains ------------------------------------------------------------------
-  // A reusable vector for building a chain without allocating per event.
-  // Handlers can re-enter (and two chains can be alive at once), so each
-  // user takes the pooled vector for its lifetime and hands it back.
+  // ---- Chains
+  // ------------------------------------------------------------------ A
+  // reusable vector for building a chain without allocating per event. Handlers
+  // can re-enter (and two chains can be alive at once), so each user takes the
+  // pooled vector for its lifetime and hands it back.
   struct Scratch {
     Router &r;
     std::vector<View *> v;
@@ -14312,10 +11417,11 @@ private:
     return false;
   }
 
-  // ---- Delivery ------------------------------------------------------------------
-  // Fires `h` along `chain` (deepest first) until a handler stops the event.
-  // Returns whether any handler ran. `filter` is for capture chains, which
-  // (unlike hit chains) were not filtered for disabled views when built.
+  // ---- Delivery
+  // ------------------------------------------------------------------ Fires
+  // `h` along `chain` (deepest first) until a handler stops the event. Returns
+  // whether any handler ran. `filter` is for capture chains, which (unlike hit
+  // chains) were not filtered for disabled views when built.
   bool bubble(const std::vector<View *> &chain, PointerEvent e,
               PointerHandler View::*h, uint64_t gen, bool filter) {
     bool ran = false;
@@ -14342,7 +11448,8 @@ private:
                        e.timeMs - c.timeMs <= kDoubleClickMs &&
                        std::abs(e.windowX - c.x) <= kDoubleClickSlop &&
                        std::abs(e.windowY - c.y) <= kDoubleClickSlop;
-    const uint8_t n = again ? static_cast<uint8_t>(std::min(c.count + 1, 255)) : 1;
+    const uint8_t n =
+        again ? static_cast<uint8_t>(std::min(c.count + 1, 255)) : 1;
     c = {target, e.button, e.windowX, e.windowY, e.timeMs, n};
     return n;
   }
@@ -14401,7 +11508,8 @@ private:
     bubble(chain, e, &View::onPointerCancel, generation_, false);
   }
 
-  // ---- Hover ---------------------------------------------------------------------
+  // ---- Hover
+  // ---------------------------------------------------------------------
   static void fireBoundary(View &v, PointerHandler View::*h,
                            const PointerEvent &proto, bool *needPoll) {
     if (!(v.*h))
@@ -14449,7 +11557,8 @@ private:
     return changed;
   }
 
-  // ---- State -----------------------------------------------------------------------
+  // ---- State
+  // -----------------------------------------------------------------------
   // Bumped by invalidate(); a dispatch that sees it change mid-flight stops
   // touching its (possibly dangling) chain.
   uint64_t generation_ = 0;
@@ -14488,7 +11597,9 @@ public:
     h.over = [this](float x, float y) { return over(x, y); };
     h.leave = [this] { leave(); };
     h.drop = [this](float x, float y, std::vector<std::string> p,
-                    std::string t) { return drop(x, y, std::move(p), std::move(t)); };
+                    std::string t) {
+      return drop(x, y, std::move(p), std::move(t));
+    };
     return h;
   }
 
@@ -14511,7 +11622,8 @@ public:
       after();
   }
   // The drop itself. False when nothing took it.
-  bool drop(float x, float y, std::vector<std::string> paths, std::string text) {
+  bool drop(float x, float y, std::vector<std::string> paths,
+            std::string text) {
     leave(); // clears any highlight first
     View *t = router_.dropTargetAt(x, y);
     DropEvent e;
@@ -14949,7 +12061,7 @@ private:
   bool hasRoot_ = false;
   static inline LiteUIImpl *activeInstance_ = nullptr;
 
-  std::function<void()> wakeHandler_; // see setWakeHandler
+  std::function<void()> wakeHandler_;  // see setWakeHandler
   std::function<void()> scaleChanged_; // see setScaleChangedHandler
   std::function<void()> onCloseRequest_;
   void handleCloseRequested() {
@@ -15260,7 +12372,8 @@ private:
   bool endScrollPress(float x, float y, const PointerEvent *e = nullptr) {
     bool changed = false;
     const uint32_t pid = e ? e->pointerId : liteui_pointer::kMousePointerId;
-    const bool owner = scrollDrag_.mode != DragMode::None && scrollOwner_ == pid;
+    const bool owner =
+        scrollDrag_.mode != DragMode::None && scrollOwner_ == pid;
     if (!owner ||
         (scrollDrag_.mode == DragMode::ContentPan && !scrollDrag_.moved))
       changed = e ? ptrRouter_.up(*e) : endPress(x, y);
@@ -15668,7 +12781,6 @@ private:
   // messages into calls on this; see liteui_pointer::Router.
   liteui_pointer::Router ptrRouter_;
 
-
   // Set by checkForUpdates whenever reconcileChildren actually rebuilt a
   // child list; consumed (and cleared) by pollAndRelayout above.
   bool structureChanged_ = false;
@@ -15816,8 +12928,8 @@ private:
     // sender (Explorer) once allowed. (This does not help the OLE path.)
     using FilterFn = BOOL(WINAPI *)(HWND, UINT, DWORD, void *);
     if (HMODULE u = GetModuleHandleW(L"user32.dll")) {
-      auto *fn = reinterpret_cast<FilterFn>(
-          reinterpret_cast<void *>(GetProcAddress(u, "ChangeWindowMessageFilterEx")));
+      auto *fn = reinterpret_cast<FilterFn>(reinterpret_cast<void *>(
+          GetProcAddress(u, "ChangeWindowMessageFilterEx")));
       if (fn)
         for (const UINT m : {static_cast<UINT>(WM_DROPFILES),
                              static_cast<UINT>(WM_COPYDATA), 0x0049u})
@@ -15846,7 +12958,6 @@ private:
 #endif
 
   liteui_drop::Dispatcher dropDisp_{ptrRouter_};
-
 
   // Called by both platform backends on every key press. Checks
   // shortcuts_ first (global, focus-independent), then falls through to
@@ -15942,11 +13053,12 @@ private:
     refreshCursor();
   }
 
-  // ---- Pen and touch ----------------------------------------------------------
-  // Backends deliver pen/finger input as *frames*: the full state of one
-  // pointer at one instant, plus every position it reported since the last
-  // frame. feedPointer() turns that into router events, so the backends only
-  // translate native data and never reimplement press/release bookkeeping.
+  // ---- Pen and touch
+  // ---------------------------------------------------------- Backends deliver
+  // pen/finger input as *frames*: the full state of one pointer at one instant,
+  // plus every position it reported since the last frame. feedPointer() turns
+  // that into router events, so the backends only translate native data and
+  // never reimplement press/release bookkeeping.
 
   // Id ranges: the mouse is 1; fingers and pens are numbered by the backend
   // from these bases so they can never collide.
@@ -15957,10 +13069,10 @@ private:
     uint32_t id = 0;
     PointerType type = PointerType::Touch;
     bool primary = true;
-    float x = 0, y = 0;     // window coordinates of the latest position
-    uint8_t buttons = 0;    // buttonBit mask that should be held NOW
-                            // (tip/finger contact = Left, barrel = Right,
-                            // second barrel = Middle)
+    float x = 0, y = 0;  // window coordinates of the latest position
+    uint8_t buttons = 0; // buttonBit mask that should be held NOW
+                         // (tip/finger contact = Left, barrel = Right,
+                         // second barrel = Middle)
     float pressure = 0, tiltX = 0, tiltY = 0, twist = 0;
     bool eraser = false;
     uint64_t timeMs = 0;
@@ -16187,9 +13299,8 @@ private:
   static void enablePerMonitorDpiAwareness() {
 #if !defined(LITEUI_NO_DPI_AWARENESS)
     using Fn = BOOL(WINAPI *)(HANDLE);
-    static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"),
-                       "SetProcessDpiAwarenessContext")));
+    static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(
+        GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
     if (fn) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
       fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
 #endif
@@ -16296,17 +13407,15 @@ private:
     // BGRA support is required for Direct2D interop. Try the GPU first,
     // fall back to WARP (Microsoft's software rasterizer) so the library
     // still runs on a machine without a usable GPU/driver.
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,
-                                        D3D_FEATURE_LEVEL_10_1,
-                                        D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     HRESULT hr = E_FAIL;
     const D3D_DRIVER_TYPE types[] = {D3D_DRIVER_TYPE_HARDWARE,
                                      D3D_DRIVER_TYPE_WARP};
     for (D3D_DRIVER_TYPE type : types) {
-      hr = D3D11CreateDevice(nullptr, type, nullptr,
-                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
-                             ARRAYSIZE(levels), D3D11_SDK_VERSION,
-                             &d3dDevice_, nullptr, nullptr);
+      hr = D3D11CreateDevice(
+          nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+          ARRAYSIZE(levels), D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
       if (SUCCEEDED(hr))
         break;
     }
@@ -16419,9 +13528,9 @@ private:
     ID2D1SolidColorBrush *brush = nullptr;
     rt->CreateSolidColorBrush(toD2DColor(c), &brush);
     if (brush) {
-      rt->FillRectangle(D2D1::RectF(snapPx(x), snapPx(y), snapPx(x + w),
-                                    snapPx(y + h)),
-                        brush);
+      rt->FillRectangle(
+          D2D1::RectF(snapPx(x), snapPx(y), snapPx(x + w), snapPx(y + h)),
+          brush);
       brush->Release();
     }
   }
@@ -16494,12 +13603,13 @@ private:
                              toLogical(static_cast<float>(pt.y))));
   }
 
-  // ---- Pen and touch (WM_POINTER*, Windows 8+) ---------------------------------
-  // Pen and finger input arrives as WM_POINTERDOWN/UPDATE/UP. We handle those
-  // two pointer types ourselves and return 0, which also stops Windows from
-  // promoting them to fake mouse messages; mouse and touchpad pointers are
-  // passed to DefWindowProc, which promotes them to the WM_MOUSE* messages the
-  // rest of this file already handles.
+  // ---- Pen and touch (WM_POINTER*, Windows 8+)
+  // --------------------------------- Pen and finger input arrives as
+  // WM_POINTERDOWN/UPDATE/UP. We handle those two pointer types ourselves and
+  // return 0, which also stops Windows from promoting them to fake mouse
+  // messages; mouse and touchpad pointers are passed to DefWindowProc, which
+  // promotes them to the WM_MOUSE* messages the rest of this file already
+  // handles.
 
   // Hover of the mouse (so a pen leaving range doesn't leave a stale hover):
   // re-derive it from where the mouse is, or un-hover everything if it isn't
@@ -16544,7 +13654,8 @@ private:
       auto sampleOf = [&](const POINTER_PEN_INFO &pi) {
         PointerSample sm;
         clientPos(pi.pointerInfo, sm.x, sm.y);
-        const bool contact = (pi.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        const bool contact =
+            (pi.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
         sm.pressure = (pi.penMask & PEN_MASK_PRESSURE)
                           ? static_cast<float>(pi.pressure) / 1024.0f // 0..1024
                           : (contact ? 0.5f : 0.0f);
@@ -16554,7 +13665,8 @@ private:
           sm.tiltY = static_cast<float>(pi.tiltY);
         if (pi.penMask & PEN_MASK_ROTATION)
           sm.twist = static_cast<float>(pi.rotation); // degrees, 0..359
-        sm.timeMs = pi.pointerInfo.dwTime ? widenMs32(pi.pointerInfo.dwTime) : 0;
+        sm.timeMs =
+            pi.pointerInfo.dwTime ? widenMs32(pi.pointerInfo.dwTime) : 0;
         return sm;
       };
       // Every sample since the last message, oldest first (the history call
@@ -16597,7 +13709,8 @@ private:
         sm.pressure = (ti.touchMask & TOUCH_MASK_PRESSURE)
                           ? static_cast<float>(ti.pressure) / 1024.0f
                           : 0.5f;
-        sm.timeMs = ti.pointerInfo.dwTime ? widenMs32(ti.pointerInfo.dwTime) : 0;
+        sm.timeMs =
+            ti.pointerInfo.dwTime ? widenMs32(ti.pointerInfo.dwTime) : 0;
         return sm;
       };
       // No stray move on the down or up itself; those carry the position.
@@ -16778,9 +13891,9 @@ private:
         POINT pt;
         GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        SetCursor(self->cursorHandleAt(
-            self->toLogical(static_cast<float>(pt.x)),
-            self->toLogical(static_cast<float>(pt.y))));
+        SetCursor(
+            self->cursorHandleAt(self->toLogical(static_cast<float>(pt.x)),
+                                 self->toLogical(static_cast<float>(pt.y))));
         return TRUE;
       }
       return DefWindowProcW(hwnd, msg, wp, lp);
@@ -16889,10 +14002,10 @@ private:
         // decrease scrollY — hence the negation. A delta that isn't a whole
         // number of notches comes from a precision touchpad/wheel.
         bool precise = std::fmod(std::abs(notches), 1.0f) != 0.0f;
-        bool changed = self->dispatchWheel(
-            self->toLogical(static_cast<float>(pt.x)),
-            self->toLogical(static_cast<float>(pt.y)), 0.0f,
-                                           -notches * 40.0f, precise);
+        bool changed =
+            self->dispatchWheel(self->toLogical(static_cast<float>(pt.x)),
+                                self->toLogical(static_cast<float>(pt.y)), 0.0f,
+                                -notches * 40.0f, precise);
         if (changed && self->hwnd_)
           InvalidateRect(self->hwnd_, nullptr, FALSE);
       }
@@ -16911,8 +14024,7 @@ private:
         bool precise = std::fmod(std::abs(notches), 1.0f) != 0.0f;
         if (self->dispatchWheel(self->toLogical(static_cast<float>(pt.x)),
                                 self->toLogical(static_cast<float>(pt.y)),
-                                notches * 40.0f,
-                                0.0f, precise) &&
+                                notches * 40.0f, 0.0f, precise) &&
             self->hwnd_)
           InvalidateRect(self->hwnd_, nullptr, FALSE);
       }
@@ -17004,14 +14116,22 @@ private:
         const int b = self->toPhysical(kResizeBorder);
         const bool l = pt.x < wr.left + b, r = pt.x >= wr.right - b;
         const bool t = pt.y < wr.top + b, bt = pt.y >= wr.bottom - b;
-        if (t && l) return HTTOPLEFT;
-        if (t && r) return HTTOPRIGHT;
-        if (bt && l) return HTBOTTOMLEFT;
-        if (bt && r) return HTBOTTOMRIGHT;
-        if (l) return HTLEFT;
-        if (r) return HTRIGHT;
-        if (t) return HTTOP;
-        if (bt) return HTBOTTOM;
+        if (t && l)
+          return HTTOPLEFT;
+        if (t && r)
+          return HTTOPRIGHT;
+        if (bt && l)
+          return HTBOTTOMLEFT;
+        if (bt && r)
+          return HTBOTTOMRIGHT;
+        if (l)
+          return HTLEFT;
+        if (r)
+          return HTRIGHT;
+        if (t)
+          return HTTOP;
+        if (bt)
+          return HTBOTTOM;
       }
       return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -17254,8 +14374,9 @@ private:
   // Direct3D 11 device as the window — whenever that size has changed
   // since it was last built, then v.onPaint is (re)invoked into it
   // whenever the size changed OR damage was reported through Canvas::damage
-  // (canvasNeedsRedraw starts true, so this always happens at least once). A plain repaint with neither condition
-  // true is a no-op: the previous frame's texture is simply reused.
+  // (canvasNeedsRedraw starts true, so this always happens at least once). A
+  // plain repaint with neither condition true is a no-op: the previous frame's
+  // texture is simply reused.
   void ensureCanvasTarget(const View &v) {
     if (!canvasDc_)
       return;
@@ -17282,12 +14403,11 @@ private:
                             D2D1_ALPHA_MODE_PREMULTIPLIED),
           dpi(), dpi());
       canvasDc_->CreateBitmap(
-          D2D1::SizeU(static_cast<UINT32>(std::max(
-                          1, static_cast<int>(
-                                 std::ceil(innerW * scale_ - 0.001f)))),
-                      static_cast<UINT32>(std::max(
-                          1, static_cast<int>(
-                                 std::ceil(innerH * scale_ - 0.001f))))),
+          D2D1::SizeU(
+              static_cast<UINT32>(std::max(
+                  1, static_cast<int>(std::ceil(innerW * scale_ - 0.001f)))),
+              static_cast<UINT32>(std::max(
+                  1, static_cast<int>(std::ceil(innerH * scale_ - 0.001f))))),
           nullptr, 0, &props, &v.computed.canvasBitmap);
       v.computed.canvasBuiltForWidth = innerW;
       v.computed.canvasBuiltForHeight = innerH;
@@ -17317,9 +14437,8 @@ private:
           // inside it, and a COPY-blend fill of transparent black clears just
           // that box (the same primitive clearRect uses).
           const float k = 1.0f / scale_;
-          const D2D1_RECT_F box =
-              D2D1::RectF(plan.dev.x0 * k, plan.dev.y0 * k, plan.dev.x1 * k,
-                          plan.dev.y1 * k);
+          const D2D1_RECT_F box = D2D1::RectF(plan.dev.x0 * k, plan.dev.y0 * k,
+                                              plan.dev.x1 * k, plan.dev.y1 * k);
           canvasDc_->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_ALIASED);
           pushedClip = true;
           ID2D1SolidColorBrush *clearBrush = nullptr;
@@ -17374,8 +14493,8 @@ private:
     const float l = std::round(x * scale_) / scale_;
     const float t = std::round(y * scale_) / scale_;
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt->DrawBitmap(bmp, D2D1::RectF(l, t, l + px.width / scale_,
-                                    t + px.height / scale_));
+    rt->DrawBitmap(
+        bmp, D2D1::RectF(l, t, l + px.width / scale_, t + px.height / scale_));
   }
 
   // `clip` is the accumulated visible region from scrollable ancestors.
@@ -17602,15 +14721,16 @@ private:
   // LITEUI_SCALE=<float> in the environment overrides this (testing, or
   // compositors without either protocol; fractional values need wp_viewporter).
   float scale_ = 1.0f;
-  int bufferScale_ = 1;           // integer scale set on the surface (non-fractional path)
+  int bufferScale_ =
+      1; // integer scale set on the surface (non-fractional path)
   bool fractionalActive_ = false; // buffer size is mapped through wp_viewport
   int cursorScale_ = 1;           // integer scale of the loaded cursor theme
   wp_viewporter *viewporter_ = nullptr;
   wp_viewport *viewport_ = nullptr;
   wp_fractional_scale_manager_v1 *fracMgr_ = nullptr;
   wp_fractional_scale_v1 *fracScale_ = nullptr;
-  uint32_t fracPreferred_ = 0;     // preferred_scale, in 120ths; 0 = none yet
-  int surfacePreferredScale_ = 0;  // wl_surface.preferred_buffer_scale; 0 = none
+  uint32_t fracPreferred_ = 0;    // preferred_scale, in 120ths; 0 = none yet
+  int surfacePreferredScale_ = 0; // wl_surface.preferred_buffer_scale; 0 = none
   struct OutputInfo {
     wl_output *output;
     int scale;
@@ -17651,7 +14771,8 @@ private:
     float s = 1.0f;
     bool frac = false;
     const char *forced = std::getenv("LITEUI_SCALE");
-    const float forcedValue = forced ? static_cast<float>(std::atof(forced)) : 0.0f;
+    const float forcedValue =
+        forced ? static_cast<float>(std::atof(forced)) : 0.0f;
     if (forcedValue >= 1.0f) {
       if (viewport_) {
         s = forcedValue;
@@ -17811,7 +14932,7 @@ private:
   EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
   EGLContext eglContext_ = EGL_NO_CONTEXT;
   EGLSurface eglSurface_ = EGL_NO_SURFACE;
-  bool eglReady_ = false; // true once initEgl() has completed
+  bool eglReady_ = false;         // true once initEgl() has completed
   EGLConfig eglConfig_ = nullptr; // kept so a lost context can be recreated
   bool recoveringContext_ = false;
   int contextLossStreak_ = 0; // consecutive lost swaps (recovery gives up at 3)
@@ -17976,7 +15097,7 @@ private:
   // event.
   static constexpr xdg_wm_base_listener wmBaseListener = {wmBasePing};
 
-// Called when the compositor wants us to (re)configure our xdg_surface.
+  // Called when the compositor wants us to (re)configure our xdg_surface.
   static void surfaceConfigure(void *data, xdg_surface *xs, uint32_t serial) {
     // Recover the LiteUI instance this callback belongs to.
     auto *self = static_cast<LiteUIImpl *>(data);
@@ -18050,14 +15171,15 @@ private:
   // Listener struct binding the two seat callbacks above to wl_seat's events.
   static constexpr wl_seat_listener seatListener = {seatCapabilities, seatName};
 
-  // ---- Touch (wl_touch) and pen (zwp_tablet_v2) ---------------------------------
-  // Both report in *frames*: a burst of events describing one instant, closed
-  // by a frame event. We fold each frame into a state per finger / pen tool,
-  // and hand it to feedPointer(). A frame that only moves things is parked and
-  // applied once per event-loop iteration with every sample it collected (so a
-  // 400 Hz pen costs one handler call per display frame yet loses nothing —
-  // PointerEvent::coalesced); a frame that presses, lifts, or changes a button
-  // first applies everything older, so ordering is preserved.
+  // ---- Touch (wl_touch) and pen (zwp_tablet_v2)
+  // --------------------------------- Both report in *frames*: a burst of
+  // events describing one instant, closed by a frame event. We fold each frame
+  // into a state per finger / pen tool, and hand it to feedPointer(). A frame
+  // that only moves things is parked and applied once per event-loop iteration
+  // with every sample it collected (so a 400 Hz pen costs one handler call per
+  // display frame yet loses nothing — PointerEvent::coalesced); a frame that
+  // presses, lifts, or changes a button first applies everything older, so
+  // ordering is preserved.
 
   // One finger currently on the surface.
   struct TouchPoint {
@@ -18065,8 +15187,8 @@ private:
     uint32_t id = 0;      // ours: unique for the process lifetime
     bool primary = false; // the first finger down while no other was
     float x = 0, y = 0;
-    bool isNew = true;    // down seen, not yet delivered
-    bool lifted = false;  // up seen, not yet delivered
+    bool isNew = true;   // down seen, not yet delivered
+    bool lifted = false; // up seen, not yet delivered
     uint64_t timeMs = 0;
     std::vector<PointerSample> pending; // motion not yet delivered
   };
@@ -18086,7 +15208,7 @@ private:
     // Set by the events of the frame being assembled; consumed at frame().
     bool dirty = false, proxIn = false, proxOut = false;
     uint32_t proxSerial = 0;
-    uint8_t desired = 0;   // buttonBit mask the pen should hold after the frame
+    uint8_t desired = 0; // buttonBit mask the pen should hold after the frame
     uint64_t lastMs = 0;
     std::vector<PointerSample> pending;
   };
@@ -18097,7 +15219,8 @@ private:
   bool penTouchPending_ = false;
 
   zwp_tablet_manager_v2 *tabletManager_ = nullptr;
-  // Native clipboard (wl_data_device): see liteui_clipboard::detail::WlClipboard.
+  // Native clipboard (wl_data_device): see
+  // liteui_clipboard::detail::WlClipboard.
   liteui_clipboard::detail::WlClipboard wlClip_;
   zwp_tablet_seat_v2 *tabletSeat_ = nullptr;
   wl_touch *touch_ = nullptr;
@@ -18136,7 +15259,8 @@ private:
 
   // Sends a pen's parked motion together with its current button state.
   bool flushTool(TabletTool &t) {
-    if (!t.havePosition || (!t.inProximity && t.desired == 0 && t.pending.empty()))
+    if (!t.havePosition ||
+        (!t.inProximity && t.desired == 0 && t.pending.empty()))
       return false;
     PointerFrame f;
     f.id = t.id;
@@ -18301,7 +15425,8 @@ private:
       setToolCursor(t);
     t.lastMs = ms;
     if (t.dirty && t.havePosition)
-      t.pending.push_back({t.x, t.y, t.pressure, t.tiltX, t.tiltY, t.twist, ms});
+      t.pending.push_back(
+          {t.x, t.y, t.pressure, t.tiltX, t.tiltY, t.twist, ms});
 
     uint8_t desired = 0;
     if (t.inProximity && !t.proxOut) {
@@ -18332,7 +15457,9 @@ private:
       redraw();
   }
 
-  static TabletTool *toolOf(void *data) { return static_cast<TabletTool *>(data); }
+  static TabletTool *toolOf(void *data) {
+    return static_cast<TabletTool *>(data);
+  }
   static void toolType(void *data, zwp_tablet_tool_v2 *, uint32_t type) {
     toolOf(data)->eraser = type == ZWP_TABLET_TOOL_V2_TYPE_ERASER;
   }
@@ -18406,11 +15533,24 @@ private:
     t->owner->processToolFrame(*t, widenMs32(time));
   }
   static constexpr zwp_tablet_tool_v2_listener toolListener = {
-      toolType,       toolIgnore2,    toolIgnore2,    toolIgnore1,
-      toolIgnoreNone, toolRemoved,    toolProximityIn, toolProximityOut,
-      toolDown,       toolUp,         toolMotion,     toolPressure,
-      toolIgnore1 /*distance*/,       toolTilt,       toolRotation,
-      toolIgnoreI /*slider*/,         toolIgnoreWheel, toolButton,
+      toolType,
+      toolIgnore2,
+      toolIgnore2,
+      toolIgnore1,
+      toolIgnoreNone,
+      toolRemoved,
+      toolProximityIn,
+      toolProximityOut,
+      toolDown,
+      toolUp,
+      toolMotion,
+      toolPressure,
+      toolIgnore1 /*distance*/,
+      toolTilt,
+      toolRotation,
+      toolIgnoreI /*slider*/,
+      toolIgnoreWheel,
+      toolButton,
       toolFrame};
 
   static void tabletSeatTabletAdded(void *, zwp_tablet_seat_v2 *,
@@ -18556,8 +15696,8 @@ private:
     a.hasValue = true;
     self->axisPending_ = true;
 #ifdef WL_POINTER_FRAME_SINCE_VERSION
-    if (self->pointer_ &&
-        wl_pointer_get_version(self->pointer_) >= WL_POINTER_FRAME_SINCE_VERSION)
+    if (self->pointer_ && wl_pointer_get_version(self->pointer_) >=
+                              WL_POINTER_FRAME_SINCE_VERSION)
       return; // v5+: wait for frame()
 #endif
     self->flushAxisFrame(); // v1-4: no frame event will ever arrive
@@ -18631,9 +15771,9 @@ private:
       return; // e.g. an axis_stop-only frame
 
     flushPendingMotion(); // hit-test against the up-to-date position
-    bool changed = dispatchWheel(static_cast<float>(pointer_x_),
-                                 static_cast<float>(pointer_y_), r.dx, r.dy,
-                                 r.precise);
+    bool changed =
+        dispatchWheel(static_cast<float>(pointer_x_),
+                      static_cast<float>(pointer_y_), r.dx, r.dy, r.precise);
     if (changed)
       redraw();
   }
@@ -18890,25 +16030,27 @@ private:
     }
     // If instead this global is the tablet manager (pens)...
     else if (strcmp(interface, zwp_tablet_manager_v2_interface.name) == 0) {
-      self->tabletManager_ = static_cast<zwp_tablet_manager_v2 *>(
-          wl_registry_bind(registry, name, &zwp_tablet_manager_v2_interface, 1));
+      self->tabletManager_ =
+          static_cast<zwp_tablet_manager_v2 *>(wl_registry_bind(
+              registry, name, &zwp_tablet_manager_v2_interface, 1));
       self->maybeCreateTabletSeat();
     }
     // HiDPI: an output (its integer scale), the viewporter, and the
     // fractional-scale manager.
     else if (strcmp(interface, wl_output_interface.name) == 0) {
-      auto *o = static_cast<wl_output *>(wl_registry_bind(
-          registry, name, &wl_output_interface, std::min<uint32_t>(version, 2)));
+      auto *o = static_cast<wl_output *>(
+          wl_registry_bind(registry, name, &wl_output_interface,
+                           std::min<uint32_t>(version, 2)));
       self->outputs_.push_back({o, 1, false});
       wl_output_add_listener(o, &outputListener, self);
     } else if (strcmp(interface, wp_viewporter_interface.name) == 0) {
       self->viewporter_ = static_cast<wp_viewporter *>(
           wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
-    } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) ==
-               0) {
-      self->fracMgr_ = static_cast<wp_fractional_scale_manager_v1 *>(
-          wl_registry_bind(registry, name,
-                           &wp_fractional_scale_manager_v1_interface, 1));
+    } else if (strcmp(interface,
+                      wp_fractional_scale_manager_v1_interface.name) == 0) {
+      self->fracMgr_ =
+          static_cast<wp_fractional_scale_manager_v1 *>(wl_registry_bind(
+              registry, name, &wp_fractional_scale_manager_v1_interface, 1));
     }
     // If instead this global is the decoration-manager interface...
     else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) ==
@@ -19096,7 +16238,8 @@ private:
   void resize(int newWidth, int newHeight) {
     width_ = newWidth;
     height_ = newHeight;
-    applyScaleGeometry(); // buffer = logical size * scale_, mapped to width_ x height_
+    applyScaleGeometry(); // buffer = logical size * scale_, mapped to width_ x
+                          // height_
     relayout();
 
     pollAndRelayout();
@@ -19347,10 +16490,14 @@ private:
     // Scissor is in device pixels: scale, expanding outwards to whole pixels
     // so a fractional edge never clips a partially covered pixel away.
     const int bw = bufferW(), bh = bufferH();
-    const int px0 = std::clamp(static_cast<int>(std::floor(x0 * scale_)), 0, bw);
-    const int px1 = std::clamp(static_cast<int>(std::ceil(x1 * scale_)), px0, bw);
-    const int py0 = std::clamp(static_cast<int>(std::floor(y0 * scale_)), 0, bh);
-    const int py1 = std::clamp(static_cast<int>(std::ceil(y1 * scale_)), py0, bh);
+    const int px0 =
+        std::clamp(static_cast<int>(std::floor(x0 * scale_)), 0, bw);
+    const int px1 =
+        std::clamp(static_cast<int>(std::ceil(x1 * scale_)), px0, bw);
+    const int py0 =
+        std::clamp(static_cast<int>(std::floor(y0 * scale_)), 0, bh);
+    const int py1 =
+        std::clamp(static_cast<int>(std::ceil(y1 * scale_)), py0, bh);
     glScissor(px0, bh - py1, px1 - px0, py1 - py0);
   }
 
@@ -19617,17 +16764,18 @@ private:
     if (v.computed.canvasNeedsRedraw && v.onPaint) {
       // Repaint only the damaged box (see liteui_canvas_damage::plan); a
       // full request (first paint, resize, device loss) repaints everything.
-      const auto plan = liteui_canvas_damage::plan(
-          v.computed.canvasFullRepaint, v.computed.canvasDamageRect, scale_, pw,
-          ph);
+      const auto plan = liteui_canvas_damage::plan(v.computed.canvasFullRepaint,
+                                                   v.computed.canvasDamageRect,
+                                                   scale_, pw, ph);
       if (!plan.nothing) {
         canvasGl_.begin(v.computed, pw, ph, plan.full ? nullptr : &plan.dev);
         {
           // The target is pw x ph device pixels; the context draws in
           // logical units (iw x ih) with a base transform of scale_.
-          CanvasContextImpl ctx(canvasGl_, scale_ == 1.0f ? static_cast<float>(iw) : innerW,
-                                scale_ == 1.0f ? static_cast<float>(ih) : innerH,
-                                &v.computed, scale_);
+          CanvasContextImpl ctx(
+              canvasGl_, scale_ == 1.0f ? static_cast<float>(iw) : innerW,
+              scale_ == 1.0f ? static_cast<float>(ih) : innerH, &v.computed,
+              scale_);
           static_cast<CanvasContext &>(ctx).setDamageState(plan.logical,
                                                            plan.full);
           v.onPaint(ctx);
@@ -19658,7 +16806,8 @@ private:
     float x = snapPx(v.computed.x + pad.left);
     float y = snapPx(v.computed.y + pad.top);
     glUniform2f(canvasUPos_, x, y);
-    glUniform2f(canvasUSize_, deviceDimF(v.computed.canvasBuiltForWidth) / scale_,
+    glUniform2f(canvasUSize_,
+                deviceDimF(v.computed.canvasBuiltForWidth) / scale_,
                 deviceDimF(v.computed.canvasBuiltForHeight) / scale_);
     glUniform2f(canvasUScreen_, static_cast<float>(width_),
                 static_cast<float>(height_));
@@ -19856,7 +17005,8 @@ private:
     // (beginScrollPress) — a thumb grab or track click consumes it entirely;
     // anything else becomes the ordinary pending-click press, resolved later
     // in handleRelease(). Only the left button interacts with scrollbars.
-    float x = static_cast<float>(pointer_x_), y = static_cast<float>(pointer_y_);
+    float x = static_cast<float>(pointer_x_),
+          y = static_cast<float>(pointer_y_);
     if (btn != MouseButton::Left || !beginScrollPress(x, y))
       beginPress(x, y, btn);
     redraw();
@@ -19936,8 +17086,8 @@ inline LiteUIImpl::LiteUIImpl(const std::string &title, int w, int h,
     // WS_THICKFRAME is what lets Windows size the window at all; the frame
     // itself is removed again in WM_NCCALCSIZE and replaced by our own
     // edge hit-testing in WM_NCHITTEST.
-    style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
-            WS_MAXIMIZEBOX;
+    style =
+        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     // CW_USEDEFAULT only means "let Windows pick" for overlapped windows,
     // so center the window in the work area ourselves.
     RECT wa{};
@@ -20791,7 +17941,8 @@ inline void LiteUIImpl::setRoot(View view) {
   // about to be destroyed (freeTextResources() below, then replaced) —
   // leaving any of these pointing at it would dangle the moment the old
   // tree's destructor runs, and the next dispatched event (a keypress
-  // via focusedView_, a scroll via scrollDrag_.target, ...) would then use-after-free.
+  // via focusedView_, a scroll via scrollDrag_.target, ...) would then
+  // use-after-free.
   focusedView_ = nullptr;
   ptrRouter_.invalidate();
   scrollDrag_ = ScrollDrag{};
@@ -21101,17 +18252,17 @@ std::optional<CanvasImage> CanvasContext::getImageData(float x, float y,
 void CanvasContext::putImageData(const CanvasImage &img, float dx, float dy) {
   static_cast<CanvasContextImpl *>(this)->putImageData(img, dx, dy);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
-                                float dy) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
+                                float dx, float dy) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, dx, dy);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
-                                float dy, float dw, float dh) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
+                                float dx, float dy, float dw, float dh) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, dx, dy, dw, dh);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float sx,
-                                float sy, float sw, float sh, float dx,
-                                float dy, float dw, float dh) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
+                                float sx, float sy, float sw, float sh,
+                                float dx, float dy, float dw, float dh) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, sx, sy, sw, sh, dx,
                                                       dy, dw, dh);
 }
@@ -21164,5 +18315,3 @@ void LiteUI::setFileDropHandler(std::function<void(DropEvent &)> fn) {
 void LiteUI::setWakeHandler(std::function<void()> fn) {
   p_->setWakeHandler(std::move(fn));
 }
-
-#endif // LITEUI_IMPLEMENTATION

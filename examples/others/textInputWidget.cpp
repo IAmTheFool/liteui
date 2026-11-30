@@ -1,4 +1,4 @@
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include <string>
 
 int main() {

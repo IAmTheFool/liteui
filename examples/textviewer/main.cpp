@@ -35,8 +35,7 @@
 // (a UTF-8 BOM is skipped, bad bytes show as U+FFFD), files up to 512 MB,
 // search is ASCII case-insensitive.
 
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include "topbar.hpp"
 
 #include <algorithm>

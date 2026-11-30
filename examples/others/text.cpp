@@ -2,7 +2,7 @@
 //
 // Text feature showcase: one row per feature, stacked in a scrollable list.
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 // Small helper: a labeled row so each example is easy to read in the window.
 // `caption` describes what's being demonstrated; `t` is the Text itself.

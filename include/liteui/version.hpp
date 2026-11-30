@@ -1,0 +1,4 @@
+#pragma once
+
+#define LITEUI_VERSION_MAJOR 0
+#define LITEUI_VERSION_MINOR 10

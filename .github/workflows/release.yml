@@ -18,11 +18,8 @@ jobs:
   ci:
     uses: ./.github/workflows/build.yml
 
-  single-header:
-    uses: ./.github/workflows/single-header-check.yml
-
   release:
-    needs: [ci, single-header]
+    needs: [ci]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -50,22 +47,17 @@ jobs:
         id: meta
         run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      # liteui is usable as a bare header drop-in, but the Linux backend needs
-      # the vendored Wayland protocol bindings alongside it. Ship both: the raw
-      # header for the "just copy this file" case, and a tarball of everything
-      # tracked at the tag (header, platform/, CMake files, tests/, examples/,
-      # docs/, LICENSE) for FetchContent / add_subdirectory / building
-      # standalone. git archive takes only tracked files, so nothing stray from
-      # the workspace can leak in, and a missing path fails the step instead of
-      # being skipped.
+      # Ship a tarball of everything tracked at the tag (include/, src/,
+      # platform/, CMake files, tests/, examples/, docs/, LICENSE) for
+      # FetchContent / add_subdirectory / building standalone. git archive
+      # takes only tracked files, so nothing stray from the workspace can leak
+      # in, and a missing path fails the step instead of being skipped.
       - name: Assemble release assets
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           mkdir dist
-          cp liteui.hpp dist/liteui.hpp
-
           git archive --format=tar.gz --prefix="liteui-${VERSION}/" \
             -o "dist/liteui-${VERSION}.tar.gz" "$GITHUB_SHA" -- . \
             ':(exclude).github' \
@@ -80,7 +72,8 @@ jobs:
           # because CMakeLists.txt refuses to build the protocol library unless
           # every one of them exists.
           tar -tzf "dist/liteui-${VERSION}.tar.gz" > dist/contents.txt
-          for f in LICENSE README.md liteui.hpp CMakeLists.txt CMakePresets.json \
+          for f in LICENSE README.md CMakeLists.txt CMakePresets.json \
+                   include/liteui/liteui.hpp src/liteui_impl.cpp \
                    cmake/LiteuiTests.cmake tests/CMakeLists.txt \
                    platform/wayland-protocols/xdg-shell-protocol.c \
                    platform/wayland-protocols/xdg-shell-client-protocol.h \
@@ -97,7 +90,7 @@ jobs:
           done
           rm dist/contents.txt
 
-          (cd dist && sha256sum liteui.hpp "liteui-${VERSION}.tar.gz" > SHA256SUMS)
+          (cd dist && sha256sum "liteui-${VERSION}.tar.gz" > SHA256SUMS)
 
       # A tag with a hyphen (v1.2.3-rc1) is published as a pre-release.
       - name: Create GitHub Release
@@ -107,6 +100,5 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            dist/liteui.hpp
             dist/liteui-${{ steps.meta.outputs.version }}.tar.gz
             dist/SHA256SUMS

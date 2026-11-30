@@ -1,4 +1,4 @@
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include <iostream>
 int main() {
   // Create the window first so the bar's buttons can talk to it.

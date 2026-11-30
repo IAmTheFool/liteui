@@ -1,5 +1,5 @@
 
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 int main() {
   LiteUI ui("Paint",900, 650);

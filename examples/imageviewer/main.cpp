@@ -41,8 +41,7 @@
 //           blur under Smooth), zoom out to see the checkerboard average to
 //           grey under Smooth/Auto but alias under Nearest.
 
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <algorithm>
 #include <chrono>

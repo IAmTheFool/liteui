@@ -20,11 +20,13 @@
 #       literoom_lut_pane_test).
 #
 #   liteui_add_test(<name> SOURCES <files...>
-#                   [INCLUDES <dirs...>] [LITEUI] [THREADS] [NO_SANITIZE]
+#                   [INCLUDES <dirs...>] [LITEUI] [LITEUI_INTERNAL] [THREADS] [NO_SANITIZE]
 #                   [LABEL <label>] [TIMEOUT <seconds>])
 #       Catch2 test executable `liteui_<name>_test` with one CTest entry per
 #       Catch2 test case, named `liteui_<name>.<case>`.
 #         LITEUI       link liteui::liteui (the test needs the library)
+#         LITEUI_INTERNAL  the test compiles src/liteui_impl.cpp itself: link
+#                      liteui_internal (platform libs + include paths), not the library
 #         THREADS      link the platform thread library
 #         NO_SANITIZE  never sanitize this one (float-exact tests, ...)
 #         LABEL        CTest label, so `ctest -L <label>` selects it
@@ -112,7 +114,7 @@ function(liteui_enable_sanitizers tgt env_out)
 endfunction()
 
 function(liteui_add_test name)
-    cmake_parse_arguments(A "LITEUI;THREADS;NO_SANITIZE" "TIMEOUT;LABEL" "SOURCES;INCLUDES" ${ARGN})
+    cmake_parse_arguments(A "LITEUI;LITEUI_INTERNAL;THREADS;NO_SANITIZE" "TIMEOUT;LABEL" "SOURCES;INCLUDES" ${ARGN})
     if(NOT A_SOURCES)
         message(FATAL_ERROR "liteui_add_test(${name}): SOURCES is required")
     endif()
@@ -130,6 +132,9 @@ function(liteui_add_test name)
     if(A_LITEUI)
         target_link_libraries(${tgt} PRIVATE liteui::liteui)
     endif()
+    if(A_LITEUI_INTERNAL)
+        target_link_libraries(${tgt} PRIVATE liteui_internal)
+    endif()
     if(A_THREADS)
         target_link_libraries(${tgt} PRIVATE Threads::Threads)
     endif()
@@ -139,7 +144,7 @@ function(liteui_add_test name)
 
     set(_env "")
     if(NOT A_NO_SANITIZE)
-        if(A_LITEUI)
+        if(A_LITEUI OR A_LITEUI_INTERNAL)
             liteui_enable_sanitizers(${tgt} _env NO_LEAK_CHECK)
         else()
             liteui_enable_sanitizers(${tgt} _env)

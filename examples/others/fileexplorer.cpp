@@ -1,5 +1,5 @@
 // src/main.cpp
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include <filesystem>
 #include <algorithm>
 #include <memory>

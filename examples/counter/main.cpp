@@ -1,5 +1,4 @@
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 #include "topbar.hpp"
 #include "counter_model.hpp"
 

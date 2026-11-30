@@ -25,8 +25,8 @@ permissions:
 
 # A new push to the same branch/PR cancels the run still in progress.
 # The group name is literal (not github.workflow) so that, when release.yml
-# calls this workflow next to single-header-check.yml, the two don't share a
-# group and cancel each other.
+# calls this workflow, it doesn't share a group with release.yml itself and
+# cancel it.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
