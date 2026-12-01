@@ -1,8 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include "liteui/layout/style.hpp"
 #include "liteui/layout/view.hpp"
-#include <algorithm>
 
 // ---------------- Layout algorithm (flexbox subset) ----------------
 //
@@ -30,7 +30,7 @@ struct Natural {
 };
 
 float resolveAxis(const Size &s, float available, bool definite,
-                  float fitValue);
+                         float fitValue);
 
 // Clamps a resolved axis size into [minV, maxV], guarding against a
 // misconfigured maxV < minV by falling back to minV.
@@ -57,8 +57,8 @@ bool axisScrollbarVisible(Overflow ov, float content, float viewport);
 // offset). node.computed.contentW/contentH is that somewhere. Everything
 // else this function does is still the same bottom-up size query it always
 // was.
-Natural measureNatural(View &node, float availW, float availH, bool wDefinite,
-                       bool hDefinite);
+Natural measureNatural(View &node, float availW, float availH,
+                              bool wDefinite, bool hDefinite);
 
 void placeNode(View &node, float x, float y, float w, float h);
 

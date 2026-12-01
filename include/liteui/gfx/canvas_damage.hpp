@@ -139,19 +139,17 @@ inline DeviceRect toDevice(const DirtyRect &r, float scale, int pw,
   };
   d.x0 = clampI(std::floor(static_cast<double>(r.x) * scale + kEps), 0, pw);
   d.y0 = clampI(std::floor(static_cast<double>(r.y) * scale + kEps), 0, ph);
-  d.x1 =
-      clampI(std::ceil(static_cast<double>(r.right()) * scale - kEps), 0, pw);
-  d.y1 =
-      clampI(std::ceil(static_cast<double>(r.bottom()) * scale - kEps), 0, ph);
+  d.x1 = clampI(std::ceil(static_cast<double>(r.right()) * scale - kEps), 0, pw);
+  d.y1 = clampI(std::ceil(static_cast<double>(r.bottom()) * scale - kEps), 0, ph);
   return d;
 }
 
 // What one canvas redraw has to do.
 struct Plan {
-  bool nothing = false; // damage lies entirely off-canvas: skip onPaint
-  bool full = true;     // repaint the whole surface (clear everything)
-  DeviceRect dev;       // region to clear + repaint when !full
-  DirtyRect logical;    // `dev` back in logical units (what ctx.damage() says)
+  bool nothing = false;  // damage lies entirely off-canvas: skip onPaint
+  bool full = true;      // repaint the whole surface (clear everything)
+  DeviceRect dev;        // region to clear + repaint when !full
+  DirtyRect logical;     // `dev` back in logical units (what ctx.damage() says)
 };
 
 // Decides between a full and a partial redraw. A full request (first build,

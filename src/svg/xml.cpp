@@ -1,4 +1,6 @@
 // src/svg/xml.cpp
+//
+// XML parser.
 
 #include "svg/xml.hpp"
 #include <cstddef>

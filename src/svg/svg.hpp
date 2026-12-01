@@ -1,7 +1,5 @@
 #pragma once
 
-#include "liteui/core/color.hpp"
-#include "svg/xml.hpp"
 #include <cmath>
 #include <cstddef>
 #include <optional>
@@ -9,6 +7,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "liteui/core/color.hpp"
+#include "svg/xml.hpp"
 
 namespace liteui_svg {
 
@@ -58,15 +58,16 @@ struct PathOp {
 // appendArc uses for arc()/ellipse()) — kept independent of that internal
 // helper since path parsing only talks to CanvasContext's public API.
 void arcToCubics(std::vector<PathOp> &out, float x0, float y0, float rx,
-                 float ry, float xAxisRotDeg, bool largeArc, bool sweep,
-                 float x1, float y1);
+                        float ry, float xAxisRotDeg, bool largeArc, bool sweep,
+                        float x1, float y1);
 
 std::vector<PathOp> parsePathData(const std::string &d);
 
-std::vector<PathOp> rectToOps(float x, float y, float w, float h, float rx,
-                              float ry);
+std::vector<PathOp> rectToOps(float x, float y, float w, float h,
+                                     float rx, float ry);
 
-std::vector<PathOp> ellipseToOps(float cx, float cy, float rx, float ry);
+std::vector<PathOp> ellipseToOps(float cx, float cy, float rx,
+                                        float ry);
 
 std::vector<PathOp> polyToOps(const std::string &pts, bool close);
 
@@ -149,16 +150,16 @@ inline std::string attrOr(const std::unordered_map<std::string, std::string> &a,
   return it == a.end() ? def : it->second;
 }
 float attrF(const std::unordered_map<std::string, std::string> &a,
-            const std::string &k, float def = 0);
+                   const std::string &k, float def = 0);
 
 // Builds an id -> node index over the whole tree (including inside <defs>,
 // which is exactly where <use> targets usually live). Called once per
 // document before walking; the returned pointers stay valid for the
 // lifetime of the root Node they point into, which parseString keeps
 // alive for the whole parse — Document itself stores no tree pointers.
-void collectIds(
-    const liteui_xml::Node &node,
-    std::unordered_map<std::string, const liteui_xml::Node *> &idMap);
+void
+collectIds(const liteui_xml::Node &node,
+           std::unordered_map<std::string, const liteui_xml::Node *> &idMap);
 
 // Threaded through every walk() call. idMap resolves <use href="#id">
 // targets; useStack guards against reference cycles (A uses B uses A) and
@@ -170,12 +171,12 @@ struct WalkContext {
 };
 
 void walk(const liteui_xml::Node &node, Mat2x3 parentTransform,
-          InheritedStyle inherited, Document &doc, WalkContext &ctx,
-          bool isUseTarget = false);
+                 InheritedStyle inherited, Document &doc, WalkContext &ctx,
+                 bool isUseTarget = false);
 
 std::optional<Document> parseString(const std::string &xml);
 
 std::optional<Document> parseFile(const std::string &path,
-                                  std::string *errorOut = nullptr);
+                                         std::string *errorOut = nullptr);
 
 } // namespace liteui_svg

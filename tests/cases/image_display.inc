@@ -2,6 +2,7 @@
 // (Included from liteui_tests.cpp — not a standalone .cpp.)
 
 #include <limits>
+#include <array>
 
 using liteui_image::makeDisplayImage;
 

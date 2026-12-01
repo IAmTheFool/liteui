@@ -12,7 +12,6 @@
 #include "text/text_backend.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -30,4288 +29,19 @@
 #include <variant>
 #include <vector>
 #if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <d2d1.h>
-#include <d2d1_1.h>
-#include <d2d1_1helper.h>
-#include <d3d11.h>
-#include <dwrite.h>
-#include <dwrite_1.h>
-#include <dxgi1_2.h>
-#include <dxgiformat.h> // DXGI_FORMAT_R8G8B8A8_UNORM, used by Canvas::drawImage/putImageData
-#include <ole2.h> // OleInitialize, RegisterDragDrop, IDropTarget (file drop)
-#include <shellapi.h> // DragAcceptFiles / DragQueryFileW (the WM_DROPFILES fallback)
-#include <shobjidl.h>
-#include <wincodec.h>
-#include <windows.h>
-#ifndef WM_DPICHANGED
-#define WM_DPICHANGED 0x02E0
-#endif
-#include <windowsx.h> // GET_X_LPARAM/GET_Y_LPARAM/GET_WHEEL_DELTA_WPARAM, used by the mouse-wheel handlers
-#pragma comment(lib, "user32")
-#pragma comment(lib, "gdi32")
-#pragma comment(lib, "d2d1")
-#pragma comment(lib, "d3d11")
-#pragma comment(lib, "dxgi")
-#pragma comment(lib, "dwrite")
-#pragma comment(lib, "windowscodecs")
-#pragma comment(lib, "ole32")
-#pragma comment(lib, "shell32")
+#include "platform/win32_common.hpp"
+#include "platform/win32_drop_target.hpp"
 #else
-#include "fractional-scale-client-protocol.h" // Generated client bindings for wp-fractional-scale-v1 (the compositor's preferred, possibly fractional, scale).
-#include "tablet-client-protocol.h" // Generated client bindings for tablet-unstable-v2 (pen pressure/tilt/eraser/barrel buttons).
-#include "viewporter-client-protocol.h" // Generated client bindings for wp_viewporter (decouples buffer size from surface size: HiDPI).
-#include "xdg-decoration-client-protocol.h" // Generated client bindings for the xdg-decoration protocol (server-side vs client-side decorations).
-#include "xdg-shell-client-protocol.h" // Generated client bindings for the xdg-shell protocol (toplevel windows, configure events).
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GLES3/gl3.h> // OpenGL ES 3.0 (superset of the ES 2.0 entry points used so far)
-#include <cairo/cairo.h>
-#include <cctype>  // tolower: case-insensitive MIME matching
-#include <chrono>  // steady_clock: input-serial age for the native clipboard
-#include <csignal> // signal(SIGPIPE): the clipboard image writer
-#include <cstdio>  // popen, pclose, fgets
-#include <fcntl.h>
-#include <jpeglib.h>
-#include <pango/pangocairo.h> // Text shaping/layout + measurement; rendering still goes through GL (see ensureTextTexture)
-#include <png.h>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <sys/mman.h>
-#include <sys/timerfd.h>
-#include <sys/wait.h> // WIFEXITED / WEXITSTATUS on popen's pclose status
-#include <unistd.h>
-#include <wayland-client.h> // Core Wayland client protocol: displays, registries, surfaces, shm.
-#include <wayland-cursor.h> // wl_cursor_theme_load / wl_cursor_theme_get_cursor, for showing resize/arrow cursors.
-#include <wayland-egl.h>
-#include <xkbcommon/xkbcommon-keysyms.h>
-#include <xkbcommon/xkbcommon.h>
+#include "platform/linux_common.hpp"
 #endif
+#include "text/text_platform.hpp"
+#include "clipboard/clipboard_internal.hpp"
+#include "image/codec_internal.hpp"
 
-#if defined(_WIN32)
-// Converts a UTF-8 std::string to the UTF-16 wide string Win32/DirectWrite
-// APIs require. File-scope (rather than a LiteUI member) because both
-// LiteUI's WndProc path and liteui_text's DirectWrite layout builder need
-// it, and DirectWrite objects aren't tied to any particular window.
-inline std::wstring toWide(const std::string &s) {
-  int wlen = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-  std::wstring w(wlen, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), wlen);
-  return w;
-}
-inline Key vkToKey(WPARAM vk) {
-  if (vk >= 'A' && vk <= 'Z')
-    return static_cast<Key>(static_cast<int>(Key::A) + (vk - 'A'));
-  if (vk >= '0' && vk <= '9')
-    return static_cast<Key>(static_cast<int>(Key::N0) + (vk - '0'));
-  if (vk >= VK_F1 && vk <= VK_F12)
-    return static_cast<Key>(static_cast<int>(Key::F1) + (vk - VK_F1));
-  switch (vk) {
-  case VK_RETURN:
-    return Key::Enter;
-  case VK_ESCAPE:
-    return Key::Escape;
-  case VK_BACK:
-    return Key::Backspace;
-  case VK_TAB:
-    return Key::Tab;
-  case VK_SPACE:
-    return Key::Space;
-  case VK_DELETE:
-    return Key::Delete;
-  case VK_LEFT:
-    return Key::Left;
-  case VK_RIGHT:
-    return Key::Right;
-  case VK_UP:
-    return Key::Up;
-  case VK_DOWN:
-    return Key::Down;
-  case VK_HOME:
-    return Key::Home;
-  case VK_END:
-    return Key::End;
-  case VK_PRIOR:
-    return Key::PageUp;
-  case VK_NEXT:
-    return Key::PageDown;
-  case VK_SHIFT:
-    return Key::Shift;
-  case VK_CONTROL:
-    return Key::Control;
-  case VK_MENU:
-    return Key::Alt;
-  case VK_LWIN:
-  case VK_RWIN:
-    return Key::Super;
-  case VK_OEM_MINUS:
-    return Key::Minus;
-  case VK_OEM_PLUS:
-    return Key::Equal;
-  case VK_OEM_4:
-    return Key::LeftBracket;
-  case VK_OEM_6:
-    return Key::RightBracket;
-  case VK_OEM_5:
-    return Key::Backslash;
-  case VK_OEM_1:
-    return Key::Semicolon;
-  case VK_OEM_7:
-    return Key::Quote;
-  case VK_OEM_COMMA:
-    return Key::Comma;
-  case VK_OEM_PERIOD:
-    return Key::Period;
-  case VK_OEM_2:
-    return Key::Slash;
-  case VK_OEM_3:
-    return Key::Grave;
-  default:
-    return Key::Unknown;
-  }
-}
 
-inline KeyModifiers currentModifiers() {
-  KeyModifiers m;
-  m.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-  m.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-  m.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-  m.super = (GetKeyState(VK_LWIN) & 0x8000) != 0 ||
-            (GetKeyState(VK_RWIN) & 0x8000) != 0;
-  return m;
-}
-#endif
 
-// ======================= File / folder pickers =======================
-//
-// All five public pickers (openFilePicker, openFilesPicker, saveFilePicker,
-// openFolderPicker, saveFolderPicker) funnel through a single
-// platform-specific `liteui_filepicker::pick(Request)`. The platform code
-// below only knows how to show "a dialog of kind X" and hand back a list of
-// paths; the public wrappers at the bottom are platform-independent.
-namespace liteui_filepicker {
 
-enum class Mode {
-  OpenFile,
-  OpenFiles,
-  SaveFile,
-  Folder,    // pick an existing folder
-  SaveFolder // same, but "Save"/"Select" framing where the platform has it
-};
 
-struct Request {
-  Mode mode;
-  std::string title;
-  std::vector<FileFilter> filters;
-  std::string defaultName; // SaveFile only
-  std::string defaultExt;  // SaveFile only
-};
-
-inline std::optional<std::string> first(std::vector<std::string> &&v) {
-  if (v.empty())
-    return std::nullopt;
-  return std::move(v.front());
-}
-
-#if defined(_WIN32)
-
-// RAII CoInitializeEx/CoUninitialize. Only balances the call when WE were
-// the ones to initialize COM (S_OK); S_FALSE / RPC_E_CHANGED_MODE mean the
-// host app already did, and must not be uninitialized by us.
-struct ComScope {
-  bool owns;
-  ComScope()
-      : owns(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
-                                         COINIT_DISABLE_OLE1DDE) == S_OK) {}
-  ~ComScope() {
-    if (owns)
-      CoUninitialize();
-  }
-  ComScope(const ComScope &) = delete;
-  ComScope &operator=(const ComScope &) = delete;
-};
-
-// COMDLG_FILTERSPEC just points at wide strings we own, so the backing
-// wstrings must outlive SetFileTypes/Show — hence a struct held by caller.
-struct FilterSpecs {
-  std::vector<std::wstring> names, patterns;
-  std::vector<COMDLG_FILTERSPEC> specs;
-
-  explicit FilterSpecs(const std::vector<FileFilter> &filters) {
-    names.reserve(filters.size());
-    patterns.reserve(filters.size());
-    for (auto &f : filters) {
-      names.push_back(toWide(f.name));
-      patterns.push_back(toWide(f.pattern));
-    }
-    for (size_t i = 0; i < filters.size(); ++i)
-      specs.push_back({names[i].c_str(), patterns[i].c_str()});
-  }
-  void applyTo(IFileDialog *dlg) {
-    if (!specs.empty())
-      dlg->SetFileTypes(static_cast<UINT>(specs.size()), specs.data());
-  }
-};
-
-// Appends the item's filesystem path (UTF-8) to `out`. Releases `item`.
-inline void appendItemPath(IShellItem *item, std::vector<std::string> &out) {
-  PWSTR path = nullptr;
-  if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-    int len =
-        WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(len > 0 ? static_cast<size_t>(len - 1) : 0, '\0');
-    if (len > 0)
-      WideCharToMultiByte(CP_UTF8, 0, path, -1, s.data(), len, nullptr,
-                          nullptr);
-    out.push_back(std::move(s));
-    CoTaskMemFree(path);
-  }
-  item->Release();
-}
-
-template <class Dlg> struct DialogClsid;
-template <> struct DialogClsid<IFileOpenDialog> {
-  static const CLSID &get() { return CLSID_FileOpenDialog; }
-};
-template <> struct DialogClsid<IFileSaveDialog> {
-  static const CLSID &get() { return CLSID_FileSaveDialog; }
-};
-
-// The one place that creates, configures, shows and harvests an
-// IFileOpenDialog / IFileSaveDialog. `extraOpts` are OR'd into FOS_*.
-template <class Dlg>
-std::vector<std::string> showDialog(const Request &r, DWORD extraOpts) {
-  ComScope com;
-
-  Dlg *dlg = nullptr;
-  if (FAILED(CoCreateInstance(DialogClsid<Dlg>::get(), nullptr,
-                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))))
-    return {};
-
-  dlg->SetTitle(toWide(r.title).c_str());
-  if (extraOpts) {
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | extraOpts);
-  }
-  if (!r.defaultName.empty())
-    dlg->SetFileName(toWide(r.defaultName).c_str());
-  // Prompt-on-overwrite is IFileSaveDialog's default, so nothing to request.
-  if (!r.defaultExt.empty())
-    dlg->SetDefaultExtension(toWide(r.defaultExt).c_str());
-
-  FilterSpecs filters(r.filters);
-  filters.applyTo(dlg);
-
-  std::vector<std::string> out;
-  if (SUCCEEDED(dlg->Show(nullptr))) // blocks until closed
-  {
-    bool collected = false;
-    if constexpr (std::is_same_v<Dlg, IFileOpenDialog>) {
-      if (r.mode == Mode::OpenFiles) {
-        collected = true;
-        IShellItemArray *items = nullptr;
-        if (SUCCEEDED(dlg->GetResults(&items))) {
-          DWORD count = 0;
-          items->GetCount(&count);
-          for (DWORD i = 0; i < count; ++i) {
-            IShellItem *item = nullptr;
-            if (SUCCEEDED(items->GetItemAt(i, &item)))
-              appendItemPath(item, out);
-          }
-          items->Release();
-        }
-      }
-    }
-    if (!collected) {
-      IShellItem *item = nullptr;
-      if (SUCCEEDED(dlg->GetResult(&item)))
-        appendItemPath(item, out);
-    }
-  }
-  dlg->Release();
-  return out;
-}
-
-inline std::vector<std::string> pick(const Request &r) {
-  switch (r.mode) {
-  case Mode::OpenFile:
-    return showDialog<IFileOpenDialog>(r, 0);
-  case Mode::OpenFiles:
-    return showDialog<IFileOpenDialog>(r, FOS_ALLOWMULTISELECT);
-  case Mode::SaveFile:
-    return showDialog<IFileSaveDialog>(r, 0);
-  case Mode::Folder:
-    return showDialog<IFileOpenDialog>(r, FOS_PICKFOLDERS);
-  case Mode::SaveFolder:
-    return showDialog<IFileSaveDialog>(r, FOS_PICKFOLDERS);
-  }
-  return {};
-}
-
-#else // Linux — shells out to zenity, falling back to kdialog
-
-inline bool commandExists(const char *name) {
-  std::string check = std::string("command -v ") + name + " >/dev/null 2>&1";
-  return std::system(check.c_str()) == 0;
-}
-
-// Very small shell-arg escaper: single-quote the whole thing, escaping any
-// embedded single quotes. Titles/patterns here are app-supplied, but this
-// keeps popen() safe regardless.
-inline std::string shellQuote(const std::string &s) {
-  std::string out = "'";
-  for (char c : s)
-    out += (c == '\'') ? "'\\''" : std::string(1, c);
-  out += "'";
-  return out;
-}
-
-// Our patterns are ';'-separated; zenity/kdialog want space-separated.
-inline std::string spaceSeparated(const std::string &pattern) {
-  std::string g = pattern;
-  std::replace(g.begin(), g.end(), ';', ' ');
-  return g;
-}
-
-// " --file-filter='Images | *.png *.jpg'" per filter (leading space each).
-inline std::string zenityFilterArgs(const std::vector<FileFilter> &filters) {
-  std::string args;
-  for (auto &f : filters)
-    args += " --file-filter=" +
-            shellQuote(f.name + " | " + spaceSeparated(f.pattern));
-  return args;
-}
-
-// kdialog wants one trailing arg: "*.png *.jpg|Images\n*.mp3|Audio".
-// Returns " '<spec>'" (leading space), or "" when there are no filters.
-inline std::string kdialogFilterArg(const std::vector<FileFilter> &filters) {
-  if (filters.empty())
-    return {};
-  std::string spec;
-  for (size_t i = 0; i < filters.size(); ++i) {
-    if (i)
-      spec += "\n";
-    spec += spaceSeparated(filters[i].pattern) + "|" + filters[i].name;
-  }
-  return " " + shellQuote(spec);
-}
-
-// Runs whichever of the two commands matches an installed picker binary
-// (zenity preferred). Returns the raw stdout, or nullopt if neither exists,
-// the pipe failed, the user cancelled (non-zero exit), or output is empty.
-inline std::optional<std::string> runPicker(const std::string &zenityCmd,
-                                            const std::string &kdialogCmd) {
-  std::string cmd;
-  if (commandExists("zenity"))
-    cmd = zenityCmd;
-  else if (commandExists("kdialog"))
-    cmd = kdialogCmd;
-  else
-    return std::nullopt; // no picker binary available
-  cmd += " 2>/dev/null";
-
-  FILE *pipe = popen(cmd.c_str(), "r");
-  if (!pipe)
-    return std::nullopt;
-  std::string out;
-  char buf[1024];
-  while (fgets(buf, sizeof(buf), pipe))
-    out += buf;
-  int rc = pclose(pipe);
-  if (rc != 0 || out.empty())
-    return std::nullopt;
-  return out;
-}
-
-inline void trimTrailingNewlines(std::string &s) {
-  while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
-    s.pop_back();
-}
-
-inline std::vector<std::string> splitLines(const std::string &out) {
-  std::vector<std::string> result;
-  size_t start = 0;
-  while (start <= out.size()) {
-    size_t nl = out.find('\n', start);
-    std::string line = out.substr(
-        start, nl == std::string::npos ? std::string::npos : nl - start);
-    while (!line.empty() && line.back() == '\r')
-      line.pop_back();
-    if (!line.empty())
-      result.push_back(std::move(line));
-    if (nl == std::string::npos)
-      break;
-    start = nl + 1;
-  }
-  return result;
-}
-
-// Appends defaultExt to path if it doesn't already end in one of the
-// extensions listed in `filters`' patterns. Keeps zenity/kdialog (which
-// don't reliably force an extension the way Windows' dialog does) from
-// producing "export" instead of "export.png".
-inline std::string ensureExtension(std::string path,
-                                   const std::string &defaultExt,
-                                   const std::vector<FileFilter> &filters) {
-  if (defaultExt.empty() || path.empty())
-    return path;
-  auto iequal = [](char a, char b) {
-    return std::tolower(a) == std::tolower(b);
-  };
-  auto endsWithAny = [&](const std::string &p) {
-    for (auto &f : filters) {
-      size_t start = 0;
-      while (start < f.pattern.size()) {
-        size_t sep = f.pattern.find(';', start);
-        std::string glob = f.pattern.substr(start, sep - start);
-        // glob is like "*.png" — check the suffix after '*'
-        size_t star = glob.find('*');
-        if (star != std::string::npos) {
-          std::string suffix = glob.substr(star + 1);
-          if (suffix.size() <= p.size() &&
-              std::equal(suffix.rbegin(), suffix.rend(), p.rbegin(), iequal))
-            return true;
-        }
-        if (sep == std::string::npos)
-          break;
-        start = sep + 1;
-      }
-    }
-    return false;
-  };
-  if (!filters.empty() && endsWithAny(path))
-    return path;
-  if (path.size() >= defaultExt.size() + 1 &&
-      path[path.size() - defaultExt.size() - 1] == '.' &&
-      std::equal(defaultExt.rbegin(), defaultExt.rend(), path.rbegin(), iequal))
-    return path;
-  return path + "." + defaultExt;
-}
-
-inline std::vector<std::string> pick(const Request &r) {
-  const std::string t = shellQuote(r.title);
-  const std::string zf = zenityFilterArgs(r.filters);
-  const std::string kf = kdialogFilterArg(r.filters);
-  std::string zen, kde;
-
-  switch (r.mode) {
-  case Mode::OpenFile:
-    zen = "zenity --file-selection --title=" + t + zf;
-    kde = "kdialog --getopenfilename . --title " + t + kf;
-    break;
-  case Mode::OpenFiles:
-    zen = "zenity --file-selection --multiple --separator=" + shellQuote("\n") +
-          " --title=" + t + zf;
-    kde = "kdialog --getopenfilename . --multiple --separate-output "
-          "--title " +
-          t + kf;
-    break;
-  case Mode::SaveFile:
-    zen = "zenity --file-selection --save --confirm-overwrite --title=" + t;
-    if (!r.defaultName.empty())
-      zen += " --filename=" + shellQuote(r.defaultName);
-    zen += zf;
-    // kdialog itself prompts on overwrite by default.
-    kde = "kdialog --getsavefilename " +
-          shellQuote(r.defaultName.empty() ? "." : r.defaultName) + kf +
-          " --title " + t;
-    break;
-  case Mode::Folder:
-  case Mode::SaveFolder:
-    // zenity/kdialog have no separate "save" mode for directories; the
-    // two modes differ only in the title the caller passes.
-    zen = "zenity --file-selection --directory --title=" + t;
-    kde = "kdialog --getexistingdirectory . --title " + t;
-    break;
-  }
-
-  auto raw = runPicker(zen, kde);
-  if (!raw)
-    return {};
-
-  if (r.mode == Mode::OpenFiles)
-    return splitLines(*raw);
-
-  trimTrailingNewlines(*raw);
-  if (r.mode == Mode::SaveFile)
-    *raw = ensureExtension(std::move(*raw), r.defaultExt, r.filters);
-  return {std::move(*raw)};
-}
-
-#endif // _WIN32
-
-} // namespace liteui_filepicker
-
-// ---- Public API: platform-independent wrappers over pick() ----
-
-std::optional<std::string>
-openFilePicker(const std::string &title,
-               const std::vector<FileFilter> &filters) {
-  return liteui_filepicker::first(liteui_filepicker::pick(
-      {liteui_filepicker::Mode::OpenFile, title, filters, {}, {}}));
-}
-
-std::vector<std::string>
-openFilesPicker(const std::string &title,
-                const std::vector<FileFilter> &filters) {
-  return liteui_filepicker::pick(
-      {liteui_filepicker::Mode::OpenFiles, title, filters, {}, {}});
-}
-
-std::optional<std::string>
-saveFilePicker(const std::string &title, const std::string &defaultName,
-               const std::vector<FileFilter> &filters,
-               const std::string &defaultExt) {
-  return liteui_filepicker::first(
-      liteui_filepicker::pick({liteui_filepicker::Mode::SaveFile, title,
-                               filters, defaultName, defaultExt}));
-}
-
-std::optional<std::string> openFolderPicker(const std::string &title) {
-  return liteui_filepicker::first(liteui_filepicker::pick(
-      {liteui_filepicker::Mode::Folder, title, {}, {}, {}}));
-}
-
-std::optional<std::string> saveFolderPicker(const std::string &title) {
-  return liteui_filepicker::first(liteui_filepicker::pick(
-      {liteui_filepicker::Mode::SaveFolder, title, {}, {}, {}}));
-}
-
-// ==================== File / text drop: Win32 OLE target ====================
-// The portable helpers (Hooks, URI-list parsing, ...) and the Dispatcher live
-// in src/core/drop.hpp.
-namespace liteui_drop {
-
-#if defined(_WIN32)
-// The window's OLE drop target: enter/over/leave/drop from IDropTarget become
-// liteui_drop::Hooks calls. Used on the UI thread (OLE calls it there).
-// Reads CF_HDROP (files) and CF_UNICODETEXT (text); always answers "copy"
-// (or "link" when only that is allowed), never "move".
-class OleDropTarget final : public IDropTarget {
-public:
-  using Convert = std::function<void(POINTL screen, float &x, float &y)>;
-  OleDropTarget(Hooks h, Convert c)
-      : hooks_(std::move(h)), convert_(std::move(c)) {}
-
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
-    if (!ppv)
-      return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_IDropTarget) {
-      *ppv = static_cast<IDropTarget *>(this);
-      AddRef();
-      return S_OK;
-    }
-    *ppv = nullptr;
-    return E_NOINTERFACE;
-  }
-  ULONG STDMETHODCALLTYPE AddRef() override {
-    return static_cast<ULONG>(InterlockedIncrement(&ref_));
-  }
-  ULONG STDMETHODCALLTYPE Release() override {
-    const LONG r = InterlockedDecrement(&ref_);
-    if (r == 0)
-      delete this;
-    return static_cast<ULONG>(r);
-  }
-
-  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *obj, DWORD, POINTL pt,
-                                      DWORD *effect) override {
-    files_ = has(obj, CF_HDROP);
-    text_ = has(obj, CF_UNICODETEXT);
-    float x = 0, y = 0;
-    convert_(pt, x, y);
-    accept_ = hooks_.enter && hooks_.enter(x, y, files_, text_);
-    *effect = pick(*effect);
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD *effect) override {
-    float x = 0, y = 0;
-    convert_(pt, x, y);
-    accept_ = hooks_.over && hooks_.over(x, y);
-    *effect = pick(*effect);
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE DragLeave() override {
-    if (hooks_.leave)
-      hooks_.leave();
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE Drop(IDataObject *obj, DWORD, POINTL pt,
-                                 DWORD *effect) override {
-    float x = 0, y = 0;
-    convert_(pt, x, y);
-    std::vector<std::string> paths;
-    std::string text;
-    std::vector<uint8_t> blob;
-    if (read(obj, CF_HDROP, blob))
-      paths = parseDropFiles(blob.data(), blob.size());
-    if (paths.empty() && read(obj, CF_UNICODETEXT, blob)) {
-      const auto *u = reinterpret_cast<const char16_t *>(blob.data());
-      size_t n = blob.size() / 2, len = 0;
-      while (len < n && u[len] != 0)
-        ++len;
-      text = utf16ToUtf8(u, len);
-    }
-    bool handled = false;
-    if (hooks_.drop && (!paths.empty() || !text.empty()))
-      handled = hooks_.drop(x, y, std::move(paths), std::move(text));
-    else if (hooks_.leave)
-      hooks_.leave(); // nothing usable: clear the highlight
-    accept_ = handled;
-    *effect = pick(*effect);
-    return S_OK;
-  }
-
-private:
-  static bool has(IDataObject *o, CLIPFORMAT cf) {
-    FORMATETC fe{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    return o && o->QueryGetData(&fe) == S_OK;
-  }
-  static bool read(IDataObject *o, CLIPFORMAT cf, std::vector<uint8_t> &out) {
-    out.clear();
-    if (!o)
-      return false;
-    FORMATETC fe{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    STGMEDIUM sm{};
-    if (FAILED(o->GetData(&fe, &sm)))
-      return false;
-    bool ok = false;
-    if (sm.tymed == TYMED_HGLOBAL && sm.hGlobal) {
-      const SIZE_T sz = GlobalSize(sm.hGlobal);
-      if (const void *p = GlobalLock(sm.hGlobal)) {
-        out.assign(static_cast<const uint8_t *>(p),
-                   static_cast<const uint8_t *>(p) + sz);
-        GlobalUnlock(sm.hGlobal);
-        ok = true;
-      }
-    }
-    ReleaseStgMedium(&sm);
-    return ok;
-  }
-  DWORD pick(DWORD allowed) const {
-    if (!accept_)
-      return DROPEFFECT_NONE;
-    if (allowed & DROPEFFECT_COPY)
-      return DROPEFFECT_COPY;
-    if (allowed & DROPEFFECT_LINK)
-      return DROPEFFECT_LINK;
-    return DROPEFFECT_NONE; // never "move": we do not delete the source
-  }
-
-  LONG ref_ = 1;
-  Hooks hooks_;
-  Convert convert_;
-  bool files_ = false, text_ = false, accept_ = false;
-};
-#endif // _WIN32
-
-} // namespace liteui_drop
-
-// ==================== Clipboard ====================
-namespace liteui_clipboard {
-
-// Same-process fallback: only used when NO working OS clipboard mechanism
-// exists (headless container, no wl-copy/xclip/xsel, Windows clipboard
-// permanently locked). It is never consulted when the OS clipboard works,
-// so it can't paste stale text over something the user copied elsewhere.
-inline std::string &internalFallback() {
-  static std::string s;
-  return s;
-}
-
-// Same idea for images: the in-process copy made by setImageWithFallback,
-// consulted only when the OS clipboard cannot be asked (see
-// getImageWithFallback).
-inline std::optional<CanvasImage> &internalImageFallback() {
-  static std::optional<CanvasImage> s;
-  return s;
-}
-
-// Normalizes "\r\n" and lone "\r" to "\n" — the editor splits lines on
-// '\n' only, so any '\r' left in pasted text would end up at the end of
-// every line.
-std::string toLF(const std::string &in) {
-  std::string out;
-  out.reserve(in.size());
-  for (size_t i = 0; i < in.size(); ++i) {
-    if (in[i] == '\r') {
-      if (i + 1 < in.size() && in[i + 1] == '\n')
-        continue;  // CRLF: drop the CR, the LF is kept on the next iteration
-      out += '\n'; // lone CR (classic Mac line ending)
-      continue;
-    }
-    out += in[i];
-  }
-  return out;
-}
-
-// Converts "\n" to "\r\n" without doubling any that are already CRLF.
-std::string toCRLF(const std::string &in) {
-  std::string out;
-  out.reserve(in.size() + in.size() / 16 + 1);
-  for (size_t i = 0; i < in.size(); ++i) {
-    if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r'))
-      out += '\r';
-    out += in[i];
-  }
-  return out;
-}
-
-namespace detail {
-// Outcome of one platform image-clipboard operation.
-enum class ClipStatus {
-  Ok,          // done / an image is present
-  Unsupported, // this backend cannot carry images (no tool, xsel, not built)
-  None,        // the clipboard works but holds no image
-  Error,       // the backend failed, or the data was not what it claimed
-  Unreachable  // the clipboard exists but could not be reached at all (a tool
-               // that would not start, a Windows clipboard another process
-               // holds open): the in-process fallback applies, like getText's
-               // nullopt
-};
-
-// Upper bound on the PNG bytes we will write to or read from the clipboard.
-// Stops a runaway/hostile selection owner from exhausting memory.
-inline constexpr size_t kMaxImageBytes = size_t(256) << 20;
-// Same idea for text read from a native Wayland selection.
-inline constexpr size_t kMaxTextBytes = size_t(64) << 20;
-
-// Whether a clipboard this process still owns at teardown is handed to an
-// external tool so it outlives us (see WlClipboard::persist). Only Wayland's
-// native path needs it; the setting exists on every platform.
-inline bool &persistOnExit() {
-  static bool v = true;
-  return v;
-}
-
-inline bool hasPngSignature(const std::vector<uint8_t> &b) {
-  static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-  return b.size() >= sizeof(sig) &&
-         std::memcmp(b.data(), sig, sizeof(sig)) == 0;
-}
-
-// True when `img` is a well-formed, non-empty RGBA8 image: positive size and
-// pixels.size() == w*h*4 (checked without overflow).
-inline bool validCanvasImage(const CanvasImage &img) {
-  if (img.width <= 0 || img.height <= 0)
-    return false;
-  const size_t w = static_cast<size_t>(img.width);
-  const size_t h = static_cast<size_t>(img.height);
-  if (w > std::numeric_limits<size_t>::max() / 4 / h)
-    return false;
-  return img.pixels.size() == w * h * 4;
-}
-
-// CanvasImage -> PNG bytes. CanvasImage is RGBA8 straight-alpha, already what
-// the encoder wants, so this is a plain copy into an ImageBuffer, no colour
-// conversion. False if the image is malformed, encoding fails, or the result
-// exceeds kMaxImageBytes.
-inline bool encodeClipboardPng(const CanvasImage &img,
-                               std::vector<uint8_t> &png) {
-  png.clear();
-  if (!validCanvasImage(img))
-    return false;
-  auto buf = ImageBuffer::create(static_cast<uint32_t>(img.width),
-                                 static_cast<uint32_t>(img.height),
-                                 PixelFormat::RGBA8_UNORM);
-  if (!buf || buf->pixels.size() != img.pixels.size())
-    return false;
-  std::memcpy(buf->pixels.data(), img.pixels.data(), img.pixels.size());
-  liteui_image::PngEncodeOptions opt;
-  opt.compression = 1; // runs on the UI thread: favour speed over size
-  if (!liteui_image::encodePngMemory(png, *buf, nullptr, opt) || png.empty() ||
-      png.size() > kMaxImageBytes) {
-    png.clear();
-    return false;
-  }
-  return true;
-}
-
-// ---- DIB (device-independent bitmap) <-> CanvasImage ----------------------
-// Plain byte-offset code with no Win32 types, so it is platform-neutral and
-// unit-testable anywhere. Only Windows uses it. All fields are little-endian.
-inline uint16_t dibGet16(const uint8_t *p) {
-  return static_cast<uint16_t>(p[0] | (p[1] << 8));
-}
-inline uint32_t dibGet32(const uint8_t *p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-inline void dibPut16(uint8_t *p, uint16_t v) {
-  p[0] = static_cast<uint8_t>(v);
-  p[1] = static_cast<uint8_t>(v >> 8);
-}
-inline void dibPut32(uint8_t *p, uint32_t v) {
-  for (int i = 0; i < 4; ++i)
-    p[i] = static_cast<uint8_t>(v >> (8 * i));
-}
-
-// Builds a packed CF_DIBV5 block: a 124-byte BITMAPV5HEADER followed by
-// bottom-up 32-bit BGRA rows (BI_BITFIELDS, alpha mask 0xFF000000, sRGB).
-// Alpha is STRAIGHT (not premultiplied). False if the image is malformed or
-// the block would exceed kMaxImageBytes.
-inline bool buildDibV5(const CanvasImage &img, std::vector<uint8_t> &out) {
-  out.clear();
-  if (!validCanvasImage(img))
-    return false;
-  constexpr size_t kHdr = 124;
-  const size_t w = static_cast<size_t>(img.width);
-  const size_t h = static_cast<size_t>(img.height);
-  const size_t pixBytes = w * h * 4; // validCanvasImage ruled out overflow
-  if (pixBytes > kMaxImageBytes - kHdr)
-    return false;
-  out.assign(kHdr + pixBytes, 0);
-  uint8_t *hd = out.data();
-  dibPut32(hd + 0, static_cast<uint32_t>(kHdr)); // bV5Size
-  dibPut32(hd + 4, static_cast<uint32_t>(w));    // bV5Width
-  dibPut32(hd + 8, static_cast<uint32_t>(h));    // bV5Height (> 0: bottom-up)
-  dibPut16(hd + 12, 1);                          // bV5Planes
-  dibPut16(hd + 14, 32);                         // bV5BitCount
-  dibPut32(hd + 16, 3); // bV5Compression = BI_BITFIELDS
-  dibPut32(hd + 20, static_cast<uint32_t>(pixBytes)); // bV5SizeImage
-  dibPut32(hd + 40, 0x00FF0000u);                     // bV5RedMask
-  dibPut32(hd + 44, 0x0000FF00u);                     // bV5GreenMask
-  dibPut32(hd + 48, 0x000000FFu);                     // bV5BlueMask
-  dibPut32(hd + 52, 0xFF000000u);                     // bV5AlphaMask
-  dibPut32(hd + 56, 0x73524742u); // bV5CSType = LCS_sRGB ('sRGB')
-  dibPut32(hd + 108, 4);          // bV5Intent = LCS_GM_IMAGES
-  uint8_t *dst = out.data() + kHdr;
-  for (size_t y = 0; y < h; ++y) {
-    const uint8_t *src = img.pixels.data() + (h - 1 - y) * w * 4; // flip
-    for (size_t x = 0; x < w; ++x, src += 4, dst += 4) {
-      dst[0] = src[2]; // B
-      dst[1] = src[1]; // G
-      dst[2] = src[0]; // R
-      dst[3] = src[3]; // A
-    }
-  }
-  return true;
-}
-
-// Parses a packed DIB (the payload of CF_DIB or CF_DIBV5) into straight RGBA8.
-// Supports 24-bit BI_RGB and 32-bit BI_RGB / BI_BITFIELDS / BI_ALPHABITFIELDS,
-// bottom-up or top-down, with a BITMAPINFOHEADER or V4/V5 header. Anything
-// else (palettised, 16-bit, RLE, JPEG/PNG-compressed, OS/2 core header) is
-// refused, so the caller falls through to the next format.
-//
-// Alpha rules (a DIB cannot say whether alpha is premultiplied, so it is
-// ALWAYS treated as straight; no un-premultiply is attempted because the two
-// cases cannot be told apart reliably):
-//   * 24-bit, or 32-bit BI_RGB with a plain header (CF_DIB): the 4th byte is
-//     unused by the format and often 0, so the image is opaque.
-//   * a non-zero alpha mask (bitfields, or a V4/V5 header's bV5AlphaMask):
-//     alpha is read through it.
-//   * a read alpha channel that is 0 in EVERY pixel is treated as "the source
-//     did not fill alpha" and the image becomes opaque.
-inline bool parseDib(const uint8_t *d, size_t size, CanvasImage &out) {
-  out = CanvasImage();
-  if (!d || size < 40)
-    return false;
-  const uint32_t hdr = dibGet32(d);
-  if (hdr < 40 || hdr > size)
-    return false;
-  const int32_t wRaw = static_cast<int32_t>(dibGet32(d + 4));
-  const int32_t hRaw = static_cast<int32_t>(dibGet32(d + 8));
-  const uint16_t planes = dibGet16(d + 12), bpp = dibGet16(d + 14);
-  const uint32_t comp = dibGet32(d + 16), clrUsed = dibGet32(d + 32);
-  constexpr uint32_t BI_RGB_ = 0, BI_BITFIELDS_ = 3, BI_ALPHABITFIELDS_ = 6;
-  if (wRaw <= 0 || hRaw == 0 || planes != 1)
-    return false;
-  if (bpp != 24 && bpp != 32)
-    return false;
-  const bool bitfields =
-      bpp == 32 && (comp == BI_BITFIELDS_ || comp == BI_ALPHABITFIELDS_);
-  if (comp != BI_RGB_ && !bitfields)
-    return false;
-  const bool topDown = hRaw < 0;
-  const uint64_t w = static_cast<uint64_t>(wRaw);
-  const uint64_t h = topDown
-                         ? static_cast<uint64_t>(-static_cast<int64_t>(hRaw))
-                         : static_cast<uint64_t>(hRaw);
-  if (w > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
-      h > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
-      w * h * 4 > kMaxImageBytes)
-    return false;
-
-  uint32_t mR = 0x00FF0000u, mG = 0x0000FF00u, mB = 0x000000FFu, mA = 0;
-  uint64_t off = hdr;
-  if (bitfields) {
-    if (hdr >= 52) { // masks are inside the header (V2+/V4/V5)
-      mR = dibGet32(d + 40);
-      mG = dibGet32(d + 44);
-      mB = dibGet32(d + 48);
-      if (hdr >= 56)
-        mA = dibGet32(d + 52);
-    } else { // plain BITMAPINFOHEADER: 3 (or 4) masks follow it
-      const size_t n = comp == BI_ALPHABITFIELDS_ ? 4 : 3;
-      if (off + n * 4 > size)
-        return false;
-      mR = dibGet32(d + off);
-      mG = dibGet32(d + off + 4);
-      mB = dibGet32(d + off + 8);
-      if (n == 4)
-        mA = dibGet32(d + off + 12);
-      off += n * 4;
-    }
-    if (!mR || !mG || !mB)
-      return false;
-  } else if (bpp == 32 && hdr >= 56) {
-    mA = dibGet32(d + 52); // V4/V5 BI_RGB that still carries an alpha mask
-  }
-  if (clrUsed > 256)
-    return false;
-  off += static_cast<uint64_t>(clrUsed) * 4; // optional colour table
-
-  const uint64_t stride = ((w * bpp + 31) / 32) * 4;
-  if (off + stride * h > size)
-    return false;
-
-  struct Chan {
-    unsigned shift = 0, max = 0;
-    static Chan of(uint32_t m) {
-      Chan c;
-      if (!m)
-        return c;
-      unsigned lo = 0, hi = 31;
-      while (!((m >> lo) & 1u))
-        ++lo;
-      while (!((m >> hi) & 1u))
-        --hi;
-      c.shift = lo;
-      c.max = (hi - lo >= 31) ? 0xFFFFFFFFu : ((1u << (hi - lo + 1)) - 1u);
-      return c;
-    }
-    uint8_t get(uint32_t v, uint32_t m) const {
-      const uint64_t x = (v & m) >> shift;
-      return max == 255 ? static_cast<uint8_t>(x)
-                        : static_cast<uint8_t>((x * 255 + max / 2) / max);
-    }
-  };
-  const Chan cR = Chan::of(mR), cG = Chan::of(mG), cB = Chan::of(mB),
-             cA = Chan::of(mA);
-
-  CanvasImage img(static_cast<int>(w), static_cast<int>(h));
-  bool anyAlpha = false;
-  for (uint64_t y = 0; y < h; ++y) {
-    const uint8_t *src = d + off + (topDown ? y : h - 1 - y) * stride;
-    uint8_t *dst = img.pixels.data() + y * w * 4;
-    for (uint64_t x = 0; x < w; ++x, dst += 4) {
-      if (bpp == 24) {
-        const uint8_t *px = src + x * 3;
-        dst[0] = px[2];
-        dst[1] = px[1];
-        dst[2] = px[0];
-        dst[3] = 255;
-      } else {
-        const uint32_t v = dibGet32(src + x * 4);
-        dst[0] = cR.get(v, mR);
-        dst[1] = cG.get(v, mG);
-        dst[2] = cB.get(v, mB);
-        if (mA) {
-          dst[3] = cA.get(v, mA);
-          anyAlpha = anyAlpha || dst[3] != 0;
-        } else {
-          dst[3] = 255;
-        }
-      }
-    }
-  }
-  if (mA && !anyAlpha) // alpha channel never filled: treat as opaque
-    for (size_t i = 3; i < img.pixels.size(); i += 4)
-      img.pixels[i] = 255;
-  out = std::move(img);
-  return true;
-}
-} // namespace detail
-
-#if defined(_WIN32)
-
-namespace detail {
-// Another process can briefly hold the clipboard open; a few short
-// retries avoids spurious failures without ever blocking noticeably.
-inline bool openClipboardRetry() {
-  for (int i = 0; i < 5; ++i) {
-    if (OpenClipboard(nullptr))
-      return true;
-    Sleep(10);
-  }
-  return false;
-}
-} // namespace detail
-
-// Returns false if the clipboard couldn't be written.
-bool setText(const std::string &utf8) {
-  // Windows apps (Notepad, Word, browsers) expect CRLF line endings.
-  std::string crlf = toCRLF(utf8);
-  int wlen = MultiByteToWideChar(CP_UTF8, 0, crlf.c_str(), -1, nullptr, 0);
-  if (wlen <= 0)
-    return false;
-  if (!detail::openClipboardRetry())
-    return false;
-  EmptyClipboard();
-  HGLOBAL hMem =
-      GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(wlen) * sizeof(wchar_t));
-  if (!hMem) {
-    CloseClipboard();
-    return false;
-  }
-  wchar_t *dst = static_cast<wchar_t *>(GlobalLock(hMem));
-  if (!dst) {
-    GlobalFree(hMem);
-    CloseClipboard();
-    return false;
-  }
-  MultiByteToWideChar(CP_UTF8, 0, crlf.c_str(), -1, dst, wlen);
-  GlobalUnlock(hMem);
-  if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-    GlobalFree(hMem); // clipboard did NOT take ownership on failure
-    CloseClipboard();
-    return false;
-  }
-  CloseClipboard(); // on success the clipboard owns hMem
-  return true;
-}
-
-// nullopt  = clipboard couldn't be opened (caller may use the fallback)
-// ""       = clipboard opened fine but holds no text (e.g. an image)
-std::optional<std::string> getText() {
-  if (!detail::openClipboardRetry())
-    return std::nullopt;
-  std::string result;
-  if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-    HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (h) {
-      const wchar_t *w = static_cast<const wchar_t *>(GlobalLock(h));
-      if (w) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr,
-                                      nullptr);
-        if (len > 1) {
-          result.assign(static_cast<size_t>(len - 1), '\0');
-          WideCharToMultiByte(CP_UTF8, 0, w, -1, result.data(), len, nullptr,
-                              nullptr);
-        }
-        GlobalUnlock(h);
-      }
-    }
-  }
-  CloseClipboard();
-  return result;
-}
-
-// ---- Windows image clipboard ----------------------------------------------
-// Write: registered "PNG" first (most apps, incl. browsers and Office, prefer
-// it because it keeps alpha), then CF_DIBV5. Formats are listed in the order
-// they were set, so the best one goes first. Windows synthesizes CF_DIB and
-// CF_BITMAP from CF_DIBV5.
-// Read: "PNG", then CF_DIBV5, then CF_DIB; the next is tried when one is
-// absent or can't be decoded. The clipboard is held only while bytes are
-// copied out; decoding happens after it is closed, so a slow decode never
-// blocks other apps.
-namespace detail {
-
-inline UINT pngClipboardFormat() {
-  static const UINT f = RegisterClipboardFormatW(L"PNG");
-  return f; // 0 if registration failed
-}
-
-// Hands `bytes` to the clipboard as format `fmt`. Must be called with the
-// clipboard open. On success the clipboard owns the memory.
-inline bool setClipboardBytes(UINT fmt, const std::vector<uint8_t> &bytes) {
-  if (!fmt || bytes.empty())
-    return false;
-  HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
-  if (!h)
-    return false;
-  void *dst = GlobalLock(h);
-  if (!dst) {
-    GlobalFree(h);
-    return false;
-  }
-  std::memcpy(dst, bytes.data(), bytes.size());
-  GlobalUnlock(h);
-  if (!SetClipboardData(fmt, h)) {
-    GlobalFree(h); // not taken: still ours
-    return false;
-  }
-  return true;
-}
-
-// Copies format `fmt` out of the clipboard (opens and closes it). False if
-// the format is absent, empty, over kMaxImageBytes, or the clipboard is busy.
-inline bool readClipboardBytes(UINT fmt, std::vector<uint8_t> &out,
-                               bool *openFailed = nullptr) {
-  out.clear();
-  if (!fmt || !IsClipboardFormatAvailable(fmt))
-    return false;
-  if (!openClipboardRetry()) {
-    if (openFailed)
-      *openFailed = true; // locked by another process, not "no such format"
-    return false;
-  }
-  bool ok = false;
-  if (HANDLE h = GetClipboardData(fmt)) {
-    const SIZE_T n = GlobalSize(h);
-    if (n > 0 && n <= kMaxImageBytes) {
-      if (const void *p = GlobalLock(h)) {
-        const auto *b = static_cast<const uint8_t *>(p);
-        out.assign(b, b + n);
-        GlobalUnlock(h);
-        ok = true;
-      }
-    }
-  }
-  CloseClipboard();
-  return ok;
-}
-
-inline bool osImageSupported() { return true; }
-
-inline ClipStatus osWriteImage(const CanvasImage &img) {
-  // Encode BEFORE opening the clipboard: the encode is the slow part.
-  std::vector<uint8_t> png, dib;
-  const bool havePng = encodeClipboardPng(img, png);
-  const bool haveDib = buildDibV5(img, dib);
-  if (!havePng && !haveDib)
-    return ClipStatus::Error;
-  if (!openClipboardRetry())
-    return ClipStatus::Unreachable;
-  EmptyClipboard();
-  bool ok = false;
-  if (havePng)
-    ok = setClipboardBytes(pngClipboardFormat(), png) || ok;
-  if (haveDib)
-    ok = setClipboardBytes(CF_DIBV5, dib) || ok;
-  CloseClipboard();
-  return ok ? ClipStatus::Ok : ClipStatus::Error;
-}
-
-inline ClipStatus osReadImage(CanvasImage &out) {
-  out = CanvasImage();
-  const UINT pngFmt = pngClipboardFormat();
-  bool anyOffered = false, couldNotOpen = false;
-  std::vector<uint8_t> bytes;
-
-  if (pngFmt && IsClipboardFormatAvailable(pngFmt)) {
-    anyOffered = true;
-    if (readClipboardBytes(pngFmt, bytes, &couldNotOpen) &&
-        hasPngSignature(bytes))
-      if (auto img = liteui_image::decodeMemory(bytes.data(), bytes.size())) {
-        out = std::move(*img);
-        return ClipStatus::Ok;
-      }
-  }
-  for (UINT fmt : {static_cast<UINT>(CF_DIBV5), static_cast<UINT>(CF_DIB)}) {
-    if (!IsClipboardFormatAvailable(fmt))
-      continue;
-    anyOffered = true;
-    if (readClipboardBytes(fmt, bytes, &couldNotOpen) &&
-        parseDib(bytes.data(), bytes.size(), out))
-      return ClipStatus::Ok;
-  }
-  if (!anyOffered)
-    return ClipStatus::None;
-  return couldNotOpen ? ClipStatus::Unreachable : ClipStatus::Error;
-}
-
-inline ClipStatus osHasImage() {
-  const UINT pngFmt = pngClipboardFormat();
-  if ((pngFmt && IsClipboardFormatAvailable(pngFmt)) ||
-      IsClipboardFormatAvailable(CF_DIBV5) ||
-      IsClipboardFormatAvailable(CF_DIB))
-    return ClipStatus::Ok;
-  return ClipStatus::None;
-}
-} // namespace detail
-
-#else // Linux: shell out to whatever clipboard tool is usable here.
-
-namespace detail {
-
-inline bool commandExists(const char *name) {
-  std::string check = std::string("command -v ") + name + " >/dev/null 2>&1";
-  return std::system(check.c_str()) == 0;
-}
-
-inline bool envSet(const char *name) {
-  const char *v = std::getenv(name);
-  return v && *v;
-}
-
-struct Tools {
-  std::string copyCmd, pasteCmd; // both empty = no usable clipboard tool
-  // PNG variants. All empty when the chosen tool can't do images (xsel).
-  // listCmd prints the offered MIME types / targets, one per line.
-  std::string imageCopyCmd, imagePasteCmd, imageListCmd;
-};
-
-// Detected once and cached. A tool only counts if its display server is
-// actually present: wl-copy installed inside a headless container is
-// useless, and treating it as "available" would suppress the fallback.
-inline const Tools &tools() {
-  static const Tools t = [] {
-    Tools r;
-    if (envSet("WAYLAND_DISPLAY") && commandExists("wl-copy") &&
-        commandExists("wl-paste")) {
-      r.copyCmd = "wl-copy";
-      // "--type text" makes wl-paste refuse non-text contents (an image)
-      // instead of dumping binary data into the editor.
-      r.pasteCmd = "wl-paste --no-newline --type text";
-      r.imageCopyCmd = "wl-copy --type image/png";
-      r.imagePasteCmd = "wl-paste --type image/png";
-      r.imageListCmd = "wl-paste --list-types";
-    } else if (envSet("DISPLAY") && commandExists("xclip")) {
-      r.copyCmd = "xclip -selection clipboard";
-      r.pasteCmd = "xclip -selection clipboard -o";
-      r.imageCopyCmd = "xclip -selection clipboard -t image/png";
-      r.imagePasteCmd = "xclip -selection clipboard -t image/png -o";
-      r.imageListCmd = "xclip -selection clipboard -t TARGETS -o";
-    } else if (envSet("DISPLAY") && commandExists("xsel")) {
-      r.copyCmd = "xsel --clipboard --input";
-      r.pasteCmd = "xsel --clipboard --output";
-      // xsel is text-only: image commands stay empty => "unsupported".
-    }
-    return r;
-  }();
-  return t;
-}
-
-// True when a tool process exited normally with status 0. pclose() returns
-// the wait status, or -1 on error.
-inline bool exitedOk(int status) {
-  return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-// Writing to a tool that died early raises SIGPIPE, which would kill the
-// whole app. Ignore it for the duration of one write and restore after.
-struct SigPipeGuard {
-  using Handler = void (*)(int);
-  Handler prev;
-  SigPipeGuard() : prev(std::signal(SIGPIPE, SIG_IGN)) {}
-  ~SigPipeGuard() {
-    if (prev != SIG_ERR)
-      std::signal(SIGPIPE, prev);
-  }
-  SigPipeGuard(const SigPipeGuard &) = delete;
-  SigPipeGuard &operator=(const SigPipeGuard &) = delete;
-};
-
-// Runs `cmd`, collecting stdout (binary-safe) into `out`. `limit` caps the
-// bytes kept; exceeding it sets `tooBig`. Returns the pclose status, or -1 if
-// the process couldn't be started.
-inline int runCapture(const std::string &cmd, std::vector<uint8_t> &out,
-                      size_t limit, bool &tooBig) {
-  out.clear();
-  tooBig = false;
-  FILE *pipe = popen((cmd + " 2>/dev/null").c_str(), "r");
-  if (!pipe)
-    return -1;
-  uint8_t buf[16384];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0) {
-    if (out.size() + n > limit) {
-      tooBig = true;
-      break; // pclose below closes our end; the tool gets EPIPE and stops
-    }
-    out.insert(out.end(), buf, buf + n);
-  }
-  return pclose(pipe);
-}
-
-// The compositor's own clipboard (wl_data_device), implemented by WlClipboard
-// below and owned by the window. When present and usable it is preferred over
-// spawning wl-copy / wl-paste / xclip: no process per call, no extra
-// dependency, and it works on compositors that offer no such tool. UI thread
-// only. The window registers itself here and clears the pointer on teardown.
-struct NativeClipboard {
-  // A data device exists, so the native path can ever work.
-  virtual bool available() const = 0;
-  // The window has keyboard focus: the compositor only sends `selection`
-  // events to the focused client, so the cached offer is trustworthy.
-  virtual bool canRead() const = 0;
-  // Focused AND holding a recent input serial, which set_selection requires.
-  virtual bool canWrite() const = 0;
-  virtual ClipStatus hasPng() = 0;
-  virtual ClipStatus readPng(std::vector<uint8_t> &png) = 0;
-  virtual ClipStatus writePng(const std::vector<uint8_t> &png) = 0;
-  // UTF-8 text. readText: Ok = text in `utf8`; None = the clipboard holds no
-  // text (or an empty string); Error = the source stalled / was unreadable.
-  virtual ClipStatus readText(std::string &utf8) = 0;
-  virtual ClipStatus writeText(const std::string &utf8) = 0;
-
-protected:
-  ~NativeClipboard() = default;
-};
-inline NativeClipboard *&nativeClipboard() {
-  static NativeClipboard *p = nullptr;
-  return p;
-}
-
-inline bool osImageSupported() {
-  const NativeClipboard *nc = nativeClipboard();
-  return (nc && nc->available()) || !tools().imageCopyCmd.empty();
-}
-
-// Pipes PNG bytes into the tool's stdin. wl-copy / xclip read all of stdin,
-// then fork to keep serving the selection, so pclose returns promptly. A
-// non-zero exit status is reported as Error.
-inline ClipStatus osWritePng(const std::vector<uint8_t> &png) {
-  const Tools &t = tools();
-  if (t.imageCopyCmd.empty())
-    return ClipStatus::Unsupported;
-  SigPipeGuard guard;
-  FILE *pipe = popen((t.imageCopyCmd + " 2>/dev/null").c_str(), "w");
-  if (!pipe)
-    return ClipStatus::Unreachable;
-  bool wrote = std::fwrite(png.data(), 1, png.size(), pipe) == png.size();
-  wrote = (std::fflush(pipe) == 0) && wrote;
-  int status = pclose(pipe);
-  return (wrote && exitedOk(status)) ? ClipStatus::Ok : ClipStatus::Error;
-}
-
-// Reads the clipboard's image/png. The tools exit non-zero when the type is
-// not on offer, which is reported as None; popen failure, an oversized
-// payload, or bytes that don't start with the PNG signature are Errors.
-inline ClipStatus osReadPng(std::vector<uint8_t> &png) {
-  png.clear();
-  const Tools &t = tools();
-  if (t.imagePasteCmd.empty())
-    return ClipStatus::Unsupported;
-  bool tooBig = false;
-  int status = runCapture(t.imagePasteCmd, png, kMaxImageBytes, tooBig);
-  if (status == -1) { // the tool could not be started at all
-    png.clear();
-    return ClipStatus::Unreachable;
-  }
-  if (tooBig) {
-    png.clear();
-    return ClipStatus::Error;
-  }
-  if (!exitedOk(status) || png.empty()) {
-    png.clear();
-    return ClipStatus::None;
-  }
-  if (!hasPngSignature(png)) {
-    png.clear();
-    return ClipStatus::Error;
-  }
-  return ClipStatus::Ok;
-}
-
-// Asks the tool which types the clipboard offers and looks for an exact
-// "image/png" line.
-inline ClipStatus osHasPngTool() {
-  const Tools &t = tools();
-  if (t.imageListCmd.empty())
-    return ClipStatus::Unsupported;
-  std::vector<uint8_t> raw;
-  bool tooBig = false;
-  int status = runCapture(t.imageListCmd, raw, size_t(64) << 10, tooBig);
-  if (status == -1)
-    return ClipStatus::Unreachable;
-  if (tooBig)
-    return ClipStatus::Error;
-  if (!exitedOk(status))
-    return ClipStatus::None; // empty clipboard also lands here
-  const std::string list(raw.begin(), raw.end());
-  size_t pos = 0;
-  while (pos <= list.size()) {
-    size_t end = list.find('\n', pos);
-    if (end == std::string::npos)
-      end = list.size();
-    std::string line = list.substr(pos, end - pos);
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-      line.pop_back();
-    if (line == "image/png")
-      return ClipStatus::Ok;
-    pos = end + 1;
-  }
-  return ClipStatus::None;
-}
-
-// Native first (when the window has focus / a fresh input serial), tools as
-// the fallback. A native answer of "no image" is final: the cached selection
-// is authoritative while focused, so we do not also spawn a tool to ask.
-inline ClipStatus osHasImage() {
-  NativeClipboard *nc = nativeClipboard();
-  if (nc && nc->canRead())
-    return nc->hasPng();
-  return osHasPngTool();
-}
-
-inline ClipStatus osWriteImage(const CanvasImage &img) {
-  NativeClipboard *nc = nativeClipboard();
-  const bool native = nc && nc->canWrite();
-  if (!native && tools().imageCopyCmd.empty())
-    return ClipStatus::Unsupported;
-  std::vector<uint8_t> png;
-  if (!encodeClipboardPng(img, png))
-    return ClipStatus::Error;
-  if (native) {
-    const ClipStatus st = nc->writePng(png);
-    if (st != ClipStatus::Unsupported)
-      return st;
-  }
-  return osWritePng(png); // Unsupported if there is no tool either
-}
-
-inline ClipStatus osReadImage(CanvasImage &out) {
-  out = CanvasImage();
-  std::vector<uint8_t> png;
-  NativeClipboard *nc = nativeClipboard();
-  const ClipStatus st =
-      (nc && nc->canRead()) ? nc->readPng(png) : osReadPng(png);
-  if (st != ClipStatus::Ok)
-    return st;
-  if (auto img = liteui_image::decodeMemory(png.data(), png.size())) {
-    out = std::move(*img);
-    return ClipStatus::Ok;
-  }
-  return ClipStatus::Error; // has the PNG signature but won't decode
-}
-
-} // namespace detail
-
-namespace detail {
-
-// ---- Native Wayland clipboard (wl_data_device) ----------------------------
-// Owned by the window; UI thread only. Uses only core wayland-client, so no
-// extra protocol files are needed.
-//
-// Reading: the compositor announces the current selection as a wl_data_offer
-// (data_offer + offer events, then `selection`). We cache its MIME list, so
-// hasPng() costs nothing, and read it with a pipe: offer.receive(mime, fd).
-// The compositor only sends `selection` to the keyboard-focused client, which
-// is why reading is gated on focus (the caller falls back to the tools).
-//
-// Writing: create a wl_data_source offering image/png and set_selection it
-// with a recent input serial. The source (and the PNG bytes) stay alive until
-// the compositor reports `cancelled`, i.e. someone else took the clipboard.
-// Each `send` request hands us a pipe; the bytes are written WITHOUT blocking
-// the UI thread: as much as fits now, the rest from the window's poll() loop
-// (appendPollFds / servicePolled). No threads.
-//
-// Drag-and-drop IN (files / text dropped on the window) shares this device,
-// because a wl_data_device takes exactly one listener. enter/motion/leave/drop
-// are forwarded to liteui_drop::Hooks; on drop the offer is read through a
-// non-blocking pipe polled from the window's loop (never the UI thread), then
-// parsed (text/uri-list -> paths) and handed to hooks.drop.
-//
-// Limits worth knowing: the protocol gives no reply to set_selection, so a
-// compositor that rejects the serial does so silently. canWrite() therefore
-// requires a serial from an input event in the last few seconds, and
-// otherwise the caller uses the tool path.
-class WlClipboard final : public NativeClipboard {
-  using Clock = std::chrono::steady_clock;
-  static constexpr const char *kPng = "image/png";
-  // How long an input serial is trusted for set_selection.
-  static constexpr std::chrono::seconds kSerialMaxAge{5};
-  // A source that stops sending for this long aborts a read; the whole read
-  // is also capped (see readPng).
-  static constexpr int kReadIdleMs = 3000;
-  static constexpr int kReadTotalMs = 20000;
-
-  // What our own source (the selection we own) carries. The data is opaque
-  // bytes; the kind stops a PNG request being answered with text and back.
-  enum class SrcKind { None, Image, Text };
-  // Offered for text, in this order, all carrying the same UTF-8 bytes (what
-  // wl-copy does). STRING/TEXT are legacy X11 names kept so old clients can
-  // still paste; Xwayland bridges them.
-  static const std::vector<std::string> &textMimes() {
-    static const std::vector<std::string> m = {"text/plain;charset=utf-8",
-                                               "text/plain", "UTF8_STRING",
-                                               "STRING", "TEXT"};
-    return m;
-  }
-
-  struct OfferInfo {
-    wl_data_offer *offer = nullptr;
-    std::vector<std::string> mimes;
-    bool dnd = false;  // arrived via drag-and-drop enter, not as the selection
-    bool busy = false; // a drop read is in flight: keep the offer alive
-  };
-  // The drag currently over the window (between enter and leave/drop).
-  struct DndSession {
-    bool active = false;
-    wl_data_offer *offer = nullptr;
-    uint32_t serial = 0;
-    uint32_t action = 0;   // last wl_data_offer.action (copy / none / ...)
-    bool files = false;    // offers text/uri-list
-    bool text = false;     // offers a text type we understand
-    bool latin1 = false;   // the text type is the legacy Latin-1 "STRING"
-    bool accepted = false; // what we last told the compositor
-    bool sentOnce = false;
-    std::string mime;           // the type we'd read (offer's own spelling)
-    float lastX = 0, lastY = 0; // last pointer position (logical)
-  };
-  // A drop whose data is still arriving.
-  struct DropReader {
-    int fd = -1;
-    wl_data_offer *offer = nullptr;
-    bool files = false;
-    bool latin1 = false;
-    float x = 0, y = 0;
-    std::string buf;
-    Clock::time_point start{}, last{};
-  };
-  // Caps on dropped data (a misbehaving source must not eat memory).
-  static constexpr size_t kMaxDropBytes = 4u << 20;
-  struct Writer {
-    int fd = -1;
-    std::shared_ptr<const std::vector<uint8_t>> data;
-    size_t off = 0;
-  };
-
-public:
-  WlClipboard() = default;
-  WlClipboard(const WlClipboard &) = delete;
-  WlClipboard &operator=(const WlClipboard &) = delete;
-  ~WlClipboard() { shutdown(); }
-
-  // ---- wiring from the window ----
-  void attach(wl_display *d) { display_ = d; }
-  void bindManager(wl_registry *registry, uint32_t name, uint32_t version) {
-    if (mgr_)
-      return;
-    mgr_ = static_cast<wl_data_device_manager *>(
-        wl_registry_bind(registry, name, &wl_data_device_manager_interface,
-                         std::min<uint32_t>(version, 3)));
-    createDevice();
-  }
-  void setSeat(wl_seat *seat) {
-    seat_ = seat;
-    createDevice();
-  }
-  // Call with the serial of a key press, button press, touch down, or
-  // keyboard enter: the events set_selection accepts.
-  void noteSerial(uint32_t serial) {
-    serial_ = serial;
-    haveSerial_ = true;
-    serialAt_ = Clock::now();
-  }
-  void setFocused(bool focused) { focused_ = focused; }
-
-  // Where drag-and-drop events go (see liteui_drop::Hooks). Without hooks
-  // every drag is declined, as before.
-  void setDropHooks(liteui_drop::Hooks h) { hooks_ = std::move(h); }
-
-  // Destroys every protocol object. Idempotent; must run before the display
-  // is disconnected.
-  void shutdown() {
-    if (nativeClipboard() == this)
-      nativeClipboard() = nullptr;
-    for (Writer &w : writers_)
-      if (w.fd >= 0)
-        ::close(w.fd);
-    writers_.clear();
-    for (DropReader &r : readers_)
-      if (r.fd >= 0)
-        ::close(r.fd);
-    readers_.clear();
-    dnd_ = {};
-    hooks_ = {};
-    // A selection we still own dies with this process. Hand it to wl-copy /
-    // xclip first so it survives, as tool-made copies always did.
-    if (persistOnExit() && src_ && srcData_ && !srcData_->empty())
-      persist();
-    if (src_) {
-      wl_data_source_destroy(src_);
-      src_ = nullptr;
-    }
-    srcData_.reset();
-    srcKind_ = SrcKind::None;
-    srcMimes_.clear();
-    for (OfferInfo &o : offers_)
-      wl_data_offer_destroy(o.offer);
-    offers_.clear();
-    selOffer_ = nullptr;
-    if (dev_) {
-#ifdef WL_DATA_DEVICE_RELEASE_SINCE_VERSION
-      if (wl_data_device_get_version(dev_) >=
-          WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
-        wl_data_device_release(dev_);
-      else
-#endif
-        wl_data_device_destroy(dev_);
-      dev_ = nullptr;
-    }
-    if (mgr_) {
-      wl_data_device_manager_destroy(mgr_);
-      mgr_ = nullptr;
-    }
-    seat_ = nullptr;
-    focused_ = false;
-    haveSerial_ = false;
-  }
-
-  // ---- poll() integration ----
-  // Appends one POLLOUT entry per in-flight write (a clipboard reader's pipe
-  // was full) and one POLLIN entry per in-flight drop read; returns how many.
-  size_t appendPollFds(std::vector<pollfd> &fds) const {
-    for (const Writer &w : writers_)
-      fds.push_back({w.fd, POLLOUT, 0});
-    for (const DropReader &r : readers_)
-      fds.push_back({r.fd, POLLIN, 0});
-    polledWriters_ = writers_.size();
-    polledReaders_ = readers_.size();
-    return polledWriters_ + polledReaders_;
-  }
-  // The poll() timeout to use: milliseconds until the earliest drop-read
-  // deadline, or -1 (wait forever) when no drop is being read.
-  int pollTimeoutMs() const {
-    if (readers_.empty())
-      return -1;
-    const auto now = Clock::now();
-    long best = -1;
-    for (const DropReader &r : readers_) {
-      const auto dl =
-          std::min(r.last + std::chrono::milliseconds(kReadIdleMs),
-                   r.start + std::chrono::milliseconds(kReadTotalMs));
-      const long ms = static_cast<long>(
-          std::max<long long>(
-              0, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now)
-                     .count()) +
-          1);
-      if (best < 0 || ms < best)
-        best = ms;
-    }
-    return static_cast<int>(best);
-  }
-  // `fds` points at the entries appendPollFds added (`n` of them). Writes that
-  // started after that call (during this iteration's dispatch) are untouched
-  // and join the next poll set.
-  void servicePolled(const pollfd *fds, size_t n) {
-    const size_t nw = std::min(polledWriters_, n);
-    const size_t nr = std::min(polledReaders_, n - nw);
-    polledWriters_ = polledReaders_ = 0;
-    size_t keep = 0;
-    for (size_t i = 0; i < writers_.size(); ++i) {
-      const bool finished =
-          (i < nw && fds[i].revents != 0) ? pumpWriter(writers_[i]) : false;
-      if (!finished) {
-        if (keep != i)
-          writers_[keep] = std::move(writers_[i]);
-        ++keep;
-      }
-    }
-    writers_.resize(keep);
-    serviceReaders(fds + nw, nr);
-  }
-
-  // ---- NativeClipboard ----
-  bool available() const override { return dev_ != nullptr; }
-  bool canRead() const override { return dev_ && focused_; }
-  bool canWrite() const override {
-    return dev_ && mgr_ && focused_ && haveSerial_ &&
-           Clock::now() - serialAt_ <= kSerialMaxAge;
-  }
-
-  ClipStatus hasPng() override {
-    if (src_) // we own the selection (the echo event may not have arrived yet)
-      return srcKind_ == SrcKind::Image ? ClipStatus::Ok : ClipStatus::None;
-    return (selOffer_ && offerHasPng(selOffer_)) ? ClipStatus::Ok
-                                                 : ClipStatus::None;
-  }
-
-  ClipStatus readPng(std::vector<uint8_t> &png) override {
-    png.clear();
-    // Our own selection: serve it directly. Asking the compositor would make
-    // us wait on ourselves (we are blocked right here).
-    if (src_) {
-      if (srcKind_ != SrcKind::Image || !srcData_)
-        return ClipStatus::None;
-      png = *srcData_;
-      return ClipStatus::Ok;
-    }
-    if (!selOffer_ || !offerHasPng(selOffer_))
-      return ClipStatus::None;
-    const ClipStatus st = receive(kPng, kMaxImageBytes, png);
-    if (st != ClipStatus::Ok)
-      return st;
-    if (!hasPngSignature(png)) {
-      png.clear();
-      return ClipStatus::Error;
-    }
-    return ClipStatus::Ok;
-  }
-
-  ClipStatus writePng(const std::vector<uint8_t> &png) override {
-    if (png.empty())
-      return ClipStatus::Error;
-    return setSelection(SrcKind::Image, {std::string(kPng)},
-                        std::vector<uint8_t>(png));
-  }
-
-  // Preference when reading: UTF-8 named types first, then plain text (taken
-  // as UTF-8, which is what GTK/Qt/wl-copy send), then legacy STRING, which
-  // is Latin-1 by definition and is converted. Anything else (uri-list, html,
-  // ...) is not text for our purposes.
-  ClipStatus readText(std::string &utf8) override {
-    utf8.clear();
-    if (src_) {
-      if (srcKind_ != SrcKind::Text || !srcData_)
-        return ClipStatus::None;
-      utf8.assign(srcData_->begin(), srcData_->end());
-      return ClipStatus::Ok;
-    }
-    if (!selOffer_)
-      return ClipStatus::None;
-    bool latin1 = false;
-    const std::string mime = pickTextMime(selOffer_, latin1);
-    if (mime.empty())
-      return ClipStatus::None;
-    std::vector<uint8_t> bytes;
-    const ClipStatus st = receive(mime, kMaxTextBytes, bytes);
-    if (st != ClipStatus::Ok)
-      return st;
-    if (latin1) {
-      utf8.reserve(bytes.size() + bytes.size() / 4);
-      for (const uint8_t b : bytes) {
-        if (b < 0x80) {
-          utf8.push_back(static_cast<char>(b));
-        } else {
-          utf8.push_back(static_cast<char>(0xC0 | (b >> 6)));
-          utf8.push_back(static_cast<char>(0x80 | (b & 0x3F)));
-        }
-      }
-    } else {
-      utf8.assign(bytes.begin(), bytes.end());
-    }
-    return ClipStatus::Ok;
-  }
-
-  ClipStatus writeText(const std::string &utf8) override {
-    return setSelection(SrcKind::Text, textMimes(),
-                        std::vector<uint8_t>(utf8.begin(), utf8.end()));
-  }
-
-private:
-  void createDevice() {
-    if (dev_ || !mgr_ || !seat_)
-      return;
-    dev_ = wl_data_device_manager_get_data_device(mgr_, seat_);
-    if (!dev_)
-      return;
-    wl_data_device_add_listener(dev_, &deviceListener, this);
-    nativeClipboard() = this;
-  }
-
-  // Becomes the clipboard owner: a fresh source offering `mimes`, all served
-  // from `bytes`. Replaces our previous source; its in-flight writes keep
-  // their own copy of the data.
-  ClipStatus setSelection(SrcKind kind, const std::vector<std::string> &mimes,
-                          std::vector<uint8_t> bytes) {
-    if (!canWrite())
-      return ClipStatus::Unsupported;
-    wl_data_source *ns = wl_data_device_manager_create_data_source(mgr_);
-    if (!ns)
-      return ClipStatus::Error;
-    wl_data_source_add_listener(ns, &sourceListener, this);
-    for (const std::string &m : mimes)
-      wl_data_source_offer(ns, m.c_str());
-    if (src_)
-      wl_data_source_destroy(src_);
-    src_ = ns;
-    srcKind_ = kind;
-    srcMimes_ = mimes;
-    srcData_ = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
-    wl_data_device_set_selection(dev_, ns, serial_);
-    flush();
-    return ClipStatus::Ok;
-  }
-
-  // Reads `mime` from the current selection offer through a pipe. Ok = bytes
-  // in `out`; None = the source sent nothing; Error = it stalled, the read
-  // failed, or it exceeded `limit`.
-  ClipStatus receive(const std::string &mime, size_t limit,
-                     std::vector<uint8_t> &out) {
-    out.clear();
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0)
-      return ClipStatus::Error;
-    wl_data_offer_receive(selOffer_, mime.c_str(), fds[1]);
-    ::close(fds[1]); // the compositor now holds the write end
-    flush();
-
-    const auto deadline =
-        Clock::now() + std::chrono::milliseconds(kReadTotalMs);
-    bool ok = true, tooBig = false;
-    uint8_t buf[65536];
-    for (;;) {
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            deadline - Clock::now())
-                            .count();
-      if (left <= 0) {
-        ok = false;
-        break;
-      }
-      pollfd p{fds[0], POLLIN, 0};
-      const int r =
-          ::poll(&p, 1, static_cast<int>(std::min<long>(left, kReadIdleMs)));
-      if (r < 0 && errno == EINTR)
-        continue;
-      if (r <= 0) { // timeout (source stalled) or poll error
-        ok = false;
-        break;
-      }
-      const ssize_t n = ::read(fds[0], buf, sizeof(buf));
-      if (n < 0 && (errno == EINTR || errno == EAGAIN))
-        continue;
-      if (n < 0) {
-        ok = false;
-        break;
-      }
-      if (n == 0) // EOF: the source finished
-        break;
-      if (out.size() + static_cast<size_t>(n) > limit) {
-        tooBig = true;
-        break;
-      }
-      out.insert(out.end(), buf, buf + n);
-    }
-    ::close(fds[0]);
-    if (!ok || tooBig) {
-      out.clear();
-      return ClipStatus::Error;
-    }
-    return out.empty() ? ClipStatus::None : ClipStatus::Ok;
-  }
-
-  // MIME names compare case-insensitively with spaces ignored, so
-  // "text/plain; charset=UTF-8" matches "text/plain;charset=utf-8".
-  static std::string normMime(const std::string &m) {
-    std::string r;
-    for (const char c : m)
-      if (c != ' ')
-        r.push_back(
-            static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    return r;
-  }
-  // The offer's own spelling of the best text type, or "" if it has none.
-  std::string pickTextMime(wl_data_offer *o, bool &latin1) {
-    latin1 = false;
-    const OfferInfo *info = findOffer(o);
-    if (!info)
-      return {};
-    static const char *const pref[] = {"text/plain;charset=utf-8",
-                                       "utf8_string", "text/plain", "string"};
-    for (const char *p : pref)
-      for (const std::string &m : info->mimes)
-        if (normMime(m) == p) {
-          latin1 = std::strcmp(p, "string") == 0;
-          return m;
-        }
-    return {};
-  }
-
-  // Best-effort: pipe our still-owned selection into wl-copy / xclip, which
-  // fork and keep serving it after we exit. Nothing is lost if none exists.
-  void persist() {
-    const Tools &t = tools();
-    const std::string &cmd =
-        srcKind_ == SrcKind::Text ? t.copyCmd : t.imageCopyCmd;
-    if (cmd.empty() || srcKind_ == SrcKind::None)
-      return;
-    SigPipeGuard guard;
-    FILE *pipe = popen((cmd + " 2>/dev/null").c_str(), "w");
-    if (!pipe)
-      return;
-    std::fwrite(srcData_->data(), 1, srcData_->size(), pipe);
-    pclose(pipe);
-  }
-
-  bool srcOffers(const char *mime) const {
-    for (const std::string &m : srcMimes_)
-      if (m == mime)
-        return true;
-    return false;
-  }
-
-  // Sends our queued requests. A full socket (EAGAIN) is waited out briefly.
-  void flush() {
-    if (!display_)
-      return;
-    for (int tries = 0; tries < 50; ++tries) {
-      if (wl_display_flush(display_) != -1 || errno != EAGAIN)
-        return;
-      pollfd p{wl_display_get_fd(display_), POLLOUT, 0};
-      ::poll(&p, 1, 100);
-    }
-  }
-
-  OfferInfo *findOffer(wl_data_offer *o) {
-    for (OfferInfo &i : offers_)
-      if (i.offer == o)
-        return &i;
-    return nullptr;
-  }
-  bool offerHasPng(wl_data_offer *o) {
-    const OfferInfo *i = findOffer(o);
-    if (!i)
-      return false;
-    for (const std::string &m : i->mimes)
-      if (m == kPng)
-        return true;
-    return false;
-  }
-  void dropOffer(wl_data_offer *o) {
-    for (size_t i = 0; i < offers_.size(); ++i)
-      if (offers_[i].offer == o) {
-        wl_data_offer_destroy(o);
-        offers_.erase(offers_.begin() + static_cast<std::ptrdiff_t>(i));
-        break;
-      }
-    if (selOffer_ == o)
-      selOffer_ = nullptr;
-  }
-  // The protocol hands us an offer object per drag, which we must destroy
-  // (except one a drop read still uses: that goes when the read ends).
-  void dropDndOffers() {
-    for (size_t i = 0; i < offers_.size();) {
-      if (offers_[i].dnd && !offers_[i].busy) {
-        wl_data_offer_destroy(offers_[i].offer);
-        offers_.erase(offers_.begin() + static_cast<std::ptrdiff_t>(i));
-      } else {
-        ++i;
-      }
-    }
-  }
-
-  // Writes as much as the pipe takes right now. True when finished (done, or
-  // the reader went away); the fd is closed in that case.
-  bool pumpWriter(Writer &w) {
-    SigPipeGuard guard; // a reader that closed early must not kill the app
-    while (w.off < w.data->size()) {
-      const size_t chunk = std::min<size_t>(w.data->size() - w.off, 65536);
-      const ssize_t k = ::write(w.fd, w.data->data() + w.off, chunk);
-      if (k > 0) {
-        w.off += static_cast<size_t>(k);
-        continue;
-      }
-      if (k < 0 && errno == EINTR)
-        continue;
-      if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-        return false; // pipe full: resume when poll() says POLLOUT
-      break;          // EPIPE or another error: the reader is gone
-    }
-    ::close(w.fd);
-    w.fd = -1;
-    return true;
-  }
-
-  // ---- drag-and-drop in ----
-  static bool hasMimeNoCase(const OfferInfo &i, const char *want,
-                            std::string *spelling = nullptr) {
-    for (const std::string &m : i.mimes)
-      if (normMime(m) == want) {
-        if (spelling)
-          *spelling = m;
-        return true;
-      }
-    return false;
-  }
-  // Tells the compositor whether we'd take a drop here (only on change).
-  // accept() names the type we want; set_actions (v3) offers "copy" only —
-  // we never move or delete the source.
-  void applyAccept(bool ok) {
-    DndSession &d = dnd_;
-    if (!d.active || !d.offer)
-      return;
-    const bool want = ok && (d.files || d.text);
-    if (d.sentOnce && want == d.accepted)
-      return;
-    d.sentOnce = true;
-    d.accepted = want;
-    wl_data_offer_accept(d.offer, d.serial, want ? d.mime.c_str() : nullptr);
-    if (wl_data_offer_get_version(d.offer) >= 3) {
-      const uint32_t a = want ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
-                              : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
-      wl_data_offer_set_actions(d.offer, a, a);
-    }
-    if (display_)
-      wl_display_flush(display_);
-  }
-  // Reads the dropped data from the poll() loop.
-  void startDropRead(float x, float y) {
-    DndSession d = dnd_;
-    dnd_ = {};
-    int fds[2];
-    if (::pipe2(fds, O_CLOEXEC) != 0) {
-      failDrop(d.offer);
-      return;
-    }
-    const int fl = fcntl(fds[0], F_GETFL);
-    if (fl >= 0)
-      fcntl(fds[0], F_SETFL, fl | O_NONBLOCK); // only OUR end
-    if (OfferInfo *i = findOffer(d.offer))
-      i->busy = true;
-    wl_data_offer_receive(d.offer, d.mime.c_str(), fds[1]);
-    ::close(fds[1]);
-    if (display_)
-      wl_display_flush(display_);
-    DropReader r;
-    r.fd = fds[0];
-    r.offer = d.offer;
-    r.files = d.files;
-    r.latin1 = d.latin1 && !d.files;
-    r.x = x;
-    r.y = y;
-    r.start = r.last = Clock::now();
-    readers_.push_back(std::move(r));
-  }
-  // A drop that cannot complete: release the offer, clear the highlight.
-  void failDrop(wl_data_offer *o) {
-    if (OfferInfo *i = findOffer(o))
-      i->busy = false;
-    dropOffer(o);
-    if (hooks_.leave)
-      hooks_.leave();
-  }
-  enum class ReadState { Pending, Done, Failed };
-  ReadState pumpReader(DropReader &r) {
-    char tmp[4096];
-    for (;;) {
-      const ssize_t k = ::read(r.fd, tmp, sizeof tmp);
-      if (k > 0) {
-        r.buf.append(tmp, static_cast<size_t>(k));
-        r.last = Clock::now();
-        if (r.buf.size() > kMaxDropBytes)
-          return ReadState::Failed;
-        continue;
-      }
-      if (k == 0)
-        return ReadState::Done;
-      if (errno == EINTR)
-        continue;
-      if (errno == EAGAIN || errno == EWOULDBLOCK)
-        return ReadState::Pending;
-      return ReadState::Failed;
-    }
-  }
-  void serviceReaders(const pollfd *fds, size_t n) {
-    if (readers_.empty())
-      return;
-    const auto now = Clock::now();
-    std::vector<DropReader> done, failed;
-    size_t keep = 0;
-    for (size_t i = 0; i < readers_.size(); ++i) {
-      DropReader &r = readers_[i];
-      ReadState st = ReadState::Pending;
-      if (i < n && fds[i].revents != 0)
-        st = pumpReader(r);
-      if (st == ReadState::Pending &&
-          (now - r.last > std::chrono::milliseconds(kReadIdleMs) ||
-           now - r.start > std::chrono::milliseconds(kReadTotalMs)))
-        st = ReadState::Failed;
-      if (st == ReadState::Pending) {
-        if (keep != i)
-          readers_[keep] = std::move(readers_[i]);
-        ++keep;
-      } else if (st == ReadState::Done) {
-        done.push_back(std::move(r));
-      } else {
-        failed.push_back(std::move(r));
-      }
-    }
-    readers_.resize(keep);
-    // Callbacks run app code: only after readers_ is consistent again.
-    for (DropReader &r : failed) {
-      ::close(r.fd);
-      failDrop(r.offer);
-    }
-    for (DropReader &r : done)
-      completeDrop(r);
-  }
-  void completeDrop(DropReader &r) {
-    ::close(r.fd);
-    r.fd = -1;
-    std::vector<std::string> paths;
-    std::string text;
-    if (r.files) {
-      std::vector<std::string> other;
-      paths = liteui_drop::parseUriList(r.buf, &other);
-      if (paths.empty() && !other.empty()) {
-        for (size_t i = 0; i < other.size(); ++i)
-          text += (i ? "\n" : "") + other[i];
-      }
-    } else {
-      text = r.latin1 ? liteui_drop::latin1ToUtf8(r.buf) : std::move(r.buf);
-      while (!text.empty() && text.back() == '\0')
-        text.pop_back();
-    }
-    // Tell the source we are done (v3, and only valid after a negotiated
-    // action — guaranteed here: we only read after checking it), then free it.
-    if (OfferInfo *i = findOffer(r.offer))
-      i->busy = false;
-    if (wl_data_offer_get_version(r.offer) >= 3)
-      wl_data_offer_finish(r.offer);
-    dropOffer(r.offer);
-    if (display_)
-      wl_display_flush(display_);
-    if (paths.empty() && text.empty()) {
-      if (hooks_.leave)
-        hooks_.leave();
-      return;
-    }
-    if (hooks_.drop)
-      hooks_.drop(r.x, r.y, std::move(paths), std::move(text));
-  }
-
-  // ---- wl_data_device events ----
-  static void devDataOffer(void *d, wl_data_device *, wl_data_offer *o) {
-    auto *self = static_cast<WlClipboard *>(d);
-    OfferInfo info;
-    info.offer = o;
-    self->offers_.push_back(std::move(info));
-    wl_data_offer_add_listener(o, &offerListener, self);
-  }
-  static void devEnter(void *d, wl_data_device *, uint32_t serial, wl_surface *,
-                       wl_fixed_t fx, wl_fixed_t fy, wl_data_offer *o) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (!o)
-      return;
-    OfferInfo *i = self->findOffer(o);
-    if (!i)
-      return;
-    i->dnd = true;
-    // A drag we never saw end (a compositor that skipped `leave`).
-    if (self->dnd_.active && self->dnd_.offer != o) {
-      self->dnd_ = {};
-      self->dropDndOffers();
-      i = self->findOffer(o);
-      if (!i)
-        return;
-    }
-    DndSession &s = self->dnd_;
-    s = {};
-    s.active = true;
-    s.offer = o;
-    s.serial = serial;
-    s.files = hasMimeNoCase(*i, "text/uri-list", &s.mime);
-    if (!s.files) {
-      bool latin1 = false;
-      s.mime = self->pickTextMime(o, latin1);
-      s.latin1 = latin1;
-    }
-    s.text = !s.files && !s.mime.empty();
-    s.lastX = static_cast<float>(wl_fixed_to_double(fx));
-    s.lastY = static_cast<float>(wl_fixed_to_double(fy));
-    bool ok = false;
-    if (self->hooks_.enter)
-      ok = self->hooks_.enter(static_cast<float>(wl_fixed_to_double(fx)),
-                              static_cast<float>(wl_fixed_to_double(fy)),
-                              s.files, s.text);
-    self->applyAccept(ok);
-  }
-  static void devLeave(void *d, wl_data_device *) {
-    auto *self = static_cast<WlClipboard *>(d);
-    const bool wasActive = self->dnd_.active;
-    self->dnd_ = {};
-    if (wasActive && self->hooks_.leave)
-      self->hooks_.leave();
-    self->dropDndOffers(); // a read in flight keeps its offer (busy)
-  }
-  static void devMotion(void *d, wl_data_device *, uint32_t, wl_fixed_t fx,
-                        wl_fixed_t fy) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (!self->dnd_.active)
-      return;
-    bool ok = false;
-    if (self->hooks_.over)
-      ok = self->hooks_.over(static_cast<float>(wl_fixed_to_double(fx)),
-                             static_cast<float>(wl_fixed_to_double(fy)));
-    self->applyAccept(ok);
-    self->dnd_.lastX = static_cast<float>(wl_fixed_to_double(fx));
-    self->dnd_.lastY = static_cast<float>(wl_fixed_to_double(fy));
-  }
-  static void devDrop(void *d, wl_data_device *) {
-    auto *self = static_cast<WlClipboard *>(d);
-    DndSession &s = self->dnd_;
-    if (!s.active || !s.offer) {
-      self->dropDndOffers();
-      return;
-    }
-    // finish() is a protocol ERROR unless an action was negotiated, so only
-    // go on when the compositor confirmed one (v3) and we accepted.
-    const bool v3 = wl_data_offer_get_version(s.offer) >= 3;
-    const bool actionOk =
-        !v3 || s.action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
-    if (!s.accepted || !actionOk || (!s.files && !s.text)) {
-      self->dnd_ = {};
-      if (self->hooks_.leave)
-        self->hooks_.leave();
-      self->dropDndOffers();
-      return;
-    }
-    self->startDropRead(s.lastX, s.lastY);
-  }
-  static void devSelection(void *d, wl_data_device *, wl_data_offer *o) {
-    auto *self = static_cast<WlClipboard *>(d);
-    wl_data_offer *old = self->selOffer_;
-    self->selOffer_ = o; // may be null: the clipboard was cleared
-    if (old && old != o)
-      self->dropOffer(old);
-  }
-  static constexpr wl_data_device_listener deviceListener = {
-      devDataOffer, devEnter, devLeave, devMotion, devDrop, devSelection};
-
-  // ---- wl_data_offer events ----
-  static void offerMime(void *d, wl_data_offer *o, const char *mime) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (OfferInfo *i = self->findOffer(o))
-      i->mimes.emplace_back(mime);
-  }
-  static void offerSourceActions(void *, wl_data_offer *, uint32_t) {}
-  static void offerAction(void *d, wl_data_offer *o, uint32_t action) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (self->dnd_.active && self->dnd_.offer == o)
-      self->dnd_.action = action;
-  }
-  static constexpr wl_data_offer_listener offerListener = {
-      offerMime, offerSourceActions, offerAction};
-
-  // ---- wl_data_source events (our own selection) ----
-  static void srcTarget(void *, wl_data_source *, const char *) {}
-  static void srcSend(void *d, wl_data_source *s, const char *mime,
-                      int32_t fd) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (s != self->src_ || !self->srcData_ || !self->srcOffers(mime)) {
-      ::close(fd);
-      return;
-    }
-    const int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0)
-      fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    Writer w;
-    w.fd = fd;
-    w.data = self->srcData_;
-    if (!self->pumpWriter(w)) // pipe full: finish from the poll() loop
-      self->writers_.push_back(std::move(w));
-  }
-  static void srcCancelled(void *d, wl_data_source *s) {
-    auto *self = static_cast<WlClipboard *>(d);
-    if (s == self->src_) {
-      self->src_ = nullptr;
-      self->srcData_.reset(); // in-flight writes still hold their own copy
-      self->srcKind_ = SrcKind::None;
-      self->srcMimes_.clear();
-    }
-    wl_data_source_destroy(s);
-  }
-  static void srcDndDropPerformed(void *, wl_data_source *) {}
-  static void srcDndFinished(void *, wl_data_source *) {}
-  static void srcAction(void *, wl_data_source *, uint32_t) {}
-  static constexpr wl_data_source_listener sourceListener = {
-      srcTarget,           srcSend,        srcCancelled,
-      srcDndDropPerformed, srcDndFinished, srcAction};
-
-  wl_display *display_ = nullptr;
-  wl_data_device_manager *mgr_ = nullptr;
-  wl_seat *seat_ = nullptr;
-  wl_data_device *dev_ = nullptr;
-  wl_data_offer *selOffer_ = nullptr; // current selection from the compositor
-  std::vector<OfferInfo> offers_;
-  wl_data_source *src_ = nullptr; // our selection, if we own it
-  std::shared_ptr<const std::vector<uint8_t>> srcData_;
-  SrcKind srcKind_ = SrcKind::None;
-  std::vector<std::string> srcMimes_; // types our source offers
-  std::vector<Writer> writers_;
-  std::vector<DropReader> readers_;
-  DndSession dnd_;
-  liteui_drop::Hooks hooks_;
-  mutable size_t polledWriters_ = 0, polledReaders_ = 0;
-  uint32_t serial_ = 0;
-  bool haveSerial_ = false;
-  bool focused_ = false;
-  Clock::time_point serialAt_{};
-};
-} // namespace detail
-
-// Returns false if no clipboard tool is available or it couldn't be run.
-bool setText(const std::string &utf8) {
-  // Native Wayland clipboard first (focused + recent input event); the tools
-  // below are the fallback. See WlClipboard for the trade-offs.
-  if (detail::NativeClipboard *nc = detail::nativeClipboard();
-      nc && nc->canWrite() && nc->writeText(utf8) == detail::ClipStatus::Ok)
-    return true;
-  const auto &t = detail::tools();
-  if (t.copyCmd.empty())
-    return false;
-  FILE *pipe = popen((t.copyCmd + " 2>/dev/null").c_str(), "w");
-  if (!pipe)
-    return false;
-  if (!utf8.empty())
-    fwrite(utf8.data(), 1, utf8.size(), pipe);
-  pclose(pipe); // wl-copy/xclip/xsel fork and detach to hold ownership,
-                // so this returns promptly
-  return true;
-}
-
-// nullopt  = no usable clipboard tool (caller may use the fallback)
-// ""       = tool ran fine but the clipboard has no text (e.g. an image)
-std::optional<std::string> getText() {
-  // Native first. While focused the compositor's cached selection is
-  // authoritative, so its answer is final: no text (or an unreadable source)
-  // is "", not a reason to spawn a tool or use the fallback.
-  if (detail::NativeClipboard *nc = detail::nativeClipboard();
-      nc && nc->canRead()) {
-    std::string text;
-    return nc->readText(text) == detail::ClipStatus::Ok ? text : std::string();
-  }
-  const auto &t = detail::tools();
-  if (t.pasteCmd.empty())
-    return std::nullopt;
-  FILE *pipe = popen((t.pasteCmd + " 2>/dev/null").c_str(), "r");
-  if (!pipe)
-    return std::nullopt;
-  std::string result;
-  char buf[4096];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0)
-    result.append(buf, n);
-  pclose(pipe);
-  return result;
-}
-
-#endif
-
-// ---- Image clipboard (platform-independent half) -----------------------
-bool imageSupported() { return detail::osImageSupported(); }
-
-bool hasImage() { return detail::osHasImage() == detail::ClipStatus::Ok; }
-
-bool setImage(const CanvasImage &image) {
-  return detail::osWriteImage(image) == detail::ClipStatus::Ok;
-}
-
-std::optional<CanvasImage> getImage() {
-  CanvasImage img;
-  if (detail::osReadImage(img) != detail::ClipStatus::Ok)
-    return std::nullopt;
-  return img;
-}
-
-// What CodeEditor actually calls.
-//
-// Set:  always mirrors into the in-process fallback, then tries the OS.
-// Get:  if the OS clipboard is reachable, its answer is final, even when
-//       that answer is "empty". The fallback is used only when there is
-//       no OS clipboard to ask. Line endings are normalized to '\n'.
-void setPersistOnExit(bool enable) { detail::persistOnExit() = enable; }
-
-void setTextWithFallback(const std::string &s) {
-  internalFallback() = s;
-  internalImageFallback()
-      .reset(); // most recent copy wins: text replaces an image
-  setText(s);
-}
-
-std::string getTextWithFallback() {
-  if (std::optional<std::string> os = getText())
-    return toLF(*os);
-  return internalFallback();
-}
-
-// ---- Image clipboard with in-process fallback ---------------------------
-bool setImageWithFallback(const CanvasImage &image) {
-  if (!detail::validCanvasImage(image))
-    return false;
-  internalImageFallback() = image;
-  internalFallback().clear(); // most recent copy wins: an image replaces text
-  return setImage(image);
-}
-
-bool hasImageWithFallback() {
-  switch (detail::osHasImage()) {
-  case detail::ClipStatus::Ok:
-    return true;
-  case detail::ClipStatus::Unsupported:
-  case detail::ClipStatus::Unreachable:
-    return internalImageFallback().has_value(); // the OS could not be asked
-  default:
-    return false; // the OS answered: no image
-  }
-}
-
-std::optional<CanvasImage> getImageWithFallback() {
-  CanvasImage img;
-  switch (detail::osReadImage(img)) {
-  case detail::ClipStatus::Ok:
-    return img;
-  case detail::ClipStatus::Unsupported:
-  case detail::ClipStatus::Unreachable:
-    return internalImageFallback(); // the OS could not be asked
-  default:
-    return std::nullopt; // the OS answered: no (readable) image
-  }
-}
-
-void clearImageFallback() { internalImageFallback().reset(); }
-
-} // namespace liteui_clipboard
-
-namespace liteui_image {
-
-// ======================================================================
-// Image files <-> ImageBuffer: the part that needs no codec library.
-// probe*, file reading/writing, input validation and the public entry
-// points live here; the actual decoders/encoders (libpng + libjpeg on
-// Linux, WIC on Windows) are the three *Backend functions below, defined
-// once per platform.
-// ======================================================================
-namespace codec_detail {
-inline uint32_t be32(const uint8_t *p) {
-  return (static_cast<uint32_t>(p[0]) << 24) |
-         (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-inline uint32_t be16(const uint8_t *p) {
-  return (static_cast<uint32_t>(p[0]) << 8) | static_cast<uint32_t>(p[1]);
-}
-
-// UTF-8 path in, FILE* out (the Windows CRT's fopen would read the path in
-// the ANSI code page, so go through the wide variant there).
-inline FILE *openFile(const std::string &path, bool forWrite) {
-#if defined(_WIN32)
-  return _wfopen(toWide(path).c_str(), forWrite ? L"wb" : L"rb");
-#else
-  return std::fopen(path.c_str(), forWrite ? "wb" : "rb");
-#endif
-}
-inline bool seekTo(FILE *f, uint64_t off) {
-#if defined(_WIN32)
-  return _fseeki64(f, static_cast<__int64>(off), SEEK_SET) == 0;
-#else
-  return fseeko(f, static_cast<off_t>(off), SEEK_SET) == 0;
-#endif
-}
-inline bool fileLength(FILE *f, uint64_t &len) {
-#if defined(_WIN32)
-  if (_fseeki64(f, 0, SEEK_END) != 0)
-    return false;
-  const __int64 n = _ftelli64(f);
-#else
-  if (fseeko(f, 0, SEEK_END) != 0)
-    return false;
-  const off_t n = ftello(f);
-#endif
-  if (n < 0)
-    return false;
-  len = static_cast<uint64_t>(n);
-  return true;
-}
-
-// Random-access byte sources for the header probe, so one parser serves
-// both a memory buffer and a file (the file is never read whole).
-struct MemSource {
-  const uint8_t *data;
-  uint64_t length;
-  uint64_t size() const { return length; }
-  bool read(uint64_t off, void *dst, size_t n) const {
-    if (off > length || n > length - off)
-      return false;
-    std::memcpy(dst, data + off, n);
-    return true;
-  }
-};
-struct FileSource {
-  FILE *f;
-  uint64_t length;
-  uint64_t size() const { return length; }
-  bool read(uint64_t off, void *dst, size_t n) const {
-    if (off > length || n > length - off)
-      return false;
-    return seekTo(f, off) && std::fread(dst, 1, n, f) == n;
-  }
-};
-
-// PNG: IHDR gives size/depth/colour type; then the chunk list is walked
-// (lengths only, nothing is read or checksummed) to see whether a tRNS
-// chunk exists and whether the file really reaches its IEND.
-template <class Src>
-std::optional<ImageInfo> probePng(const Src &src, std::string *err) {
-  auto fail = [&](const char *msg) -> std::optional<ImageInfo> {
-    if (err)
-      *err = msg;
-    return std::nullopt;
-  };
-  const uint64_t total = src.size();
-  // Layout after the 8-byte signature: length(4) "IHDR"(4) then 13 bytes:
-  // width(4) height(4) depth(1) colorType(1) compression(1) filter(1)
-  // interlace(1).
-  uint8_t h[21];
-  if (!src.read(8, h, sizeof h))
-    return fail("not a valid PNG (header too short)");
-  if (be32(h) != 13 || std::memcmp(h + 4, "IHDR", 4) != 0)
-    return fail("not a valid PNG (no IHDR chunk)");
-  ImageInfo info;
-  info.format = ImageFileFormat::Png;
-  info.width = be32(h + 8);
-  info.height = be32(h + 12);
-  info.bitDepth = h[16];
-  const int colorType = h[17];
-  if (info.width == 0 || info.height == 0 || info.width > 0x7FFFFFFFu ||
-      info.height > 0x7FFFFFFFu)
-    return fail("not a valid PNG (bad image size)");
-  const bool depthOk = info.bitDepth == 1 || info.bitDepth == 2 ||
-                       info.bitDepth == 4 || info.bitDepth == 8 ||
-                       info.bitDepth == 16;
-  const bool typeOk = colorType == 0 || colorType == 2 || colorType == 3 ||
-                      colorType == 4 || colorType == 6;
-  if (!depthOk || !typeOk)
-    return fail("not a valid PNG (bad bit depth or color type)");
-  info.hasAlpha = colorType == 4 || colorType == 6;
-
-  bool sawEnd = false;
-  uint64_t off = 8;
-  for (;;) {
-    uint8_t c[8];
-    if (off + 12 > total || !src.read(off, c, sizeof c))
-      break; // ran out of file before an IEND
-    const uint64_t len = be32(c);
-    if (len > 0x7FFFFFFFull)
-      return fail("not a valid PNG (corrupt chunk length)");
-    const uint64_t next = off + 12 + len; // length + type + data + CRC
-    if (next > total)
-      break;
-    if (std::memcmp(c + 4, "tRNS", 4) == 0)
-      info.hasAlpha = true;
-    if (std::memcmp(c + 4, "IEND", 4) == 0) {
-      sawEnd = true;
-      break;
-    }
-    off = next;
-  }
-  info.truncated = !sawEnd;
-  return info;
-}
-
-// JPEG: walk the marker segments up to the first start-of-frame, which
-// holds precision, height and width.
-template <class Src>
-std::optional<ImageInfo> probeJpeg(const Src &src, std::string *err) {
-  auto fail = [&](const char *msg) -> std::optional<ImageInfo> {
-    if (err)
-      *err = msg;
-    return std::nullopt;
-  };
-  uint64_t pos = 2; // past the FF D8 that sniffing already matched
-  for (int guard = 0; guard < 100000; ++guard) {
-    uint8_t b = 0;
-    if (!src.read(pos, &b, 1))
-      return fail("not a valid JPEG (header is truncated)");
-    if (b != 0xFF)
-      return fail("not a valid JPEG (corrupt marker)");
-    uint8_t code = 0xFF;
-    while (code == 0xFF) // any number of 0xFF fill bytes may precede a code
-    {
-      ++pos;
-      if (!src.read(pos, &code, 1))
-        return fail("not a valid JPEG (header is truncated)");
-    }
-    ++pos; // now just past the marker code
-    if (code == 0xD8 || code == 0x01 || (code >= 0xD0 && code <= 0xD7))
-      continue; // standalone marker, no length field
-    if (code == 0xD9 || code == 0xDA)
-      return fail("not a valid JPEG (no frame header before the image data)");
-    uint8_t seg[8];
-    if (!src.read(pos, seg, 2))
-      return fail("not a valid JPEG (header is truncated)");
-    const uint32_t len = be16(seg);
-    if (len < 2)
-      return fail("not a valid JPEG (corrupt segment length)");
-    const bool sof =
-        code >= 0xC0 && code <= 0xCF && code != 0xC4 && code != 0xC8 &&
-        code != 0xCC; // DHT, JPG, DAC share the range but are not frames
-    if (sof) {
-      if (len < 8 || !src.read(pos + 2, seg, 6))
-        return fail("not a valid JPEG (corrupt frame header)");
-      ImageInfo info;
-      info.format = ImageFileFormat::Jpeg;
-      info.bitDepth = seg[0];
-      info.height = be16(seg + 1);
-      info.width = be16(seg + 3);
-      if (info.width == 0 || info.height == 0)
-        return fail(
-            "unsupported JPEG (image height is not in the frame header)");
-      return info;
-    }
-    pos += len;
-  }
-  return fail("not a valid JPEG (too many segments before the frame header)");
-}
-
-template <class Src>
-std::optional<ImageInfo> probeSource(const Src &src, std::string *err) {
-  static const uint8_t kPngSig[8] = {0x89, 0x50, 0x4E, 0x47,
-                                     0x0D, 0x0A, 0x1A, 0x0A};
-  uint8_t head[8] = {};
-  const size_t n =
-      static_cast<size_t>(std::min<uint64_t>(src.size(), sizeof head));
-  if (n == 0) {
-    if (err)
-      *err = "empty file";
-    return std::nullopt;
-  }
-  if (!src.read(0, head, n)) {
-    if (err)
-      *err = "failed to read file";
-    return std::nullopt;
-  }
-  if (n == 8 && std::memcmp(head, kPngSig, 8) == 0)
-    return probePng(src, err);
-  if (n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF)
-    return probeJpeg(src, err);
-  if (err)
-    *err = "unrecognized image format (not PNG or JPEG)";
-  return std::nullopt;
-}
-
-inline bool readFileBytes(const std::string &path, std::vector<uint8_t> &out,
-                          std::string *err) {
-  FILE *f = openFile(path, false);
-  if (!f) {
-    if (err)
-      *err = "failed to open file";
-    return false;
-  }
-  uint64_t len = 0;
-  bool ok = fileLength(f, len) && seekTo(f, 0);
-  if (ok) {
-    try {
-      out.resize(static_cast<size_t>(len));
-    } catch (const std::exception &) {
-      std::fclose(f);
-      if (err)
-        *err = "out of memory";
-      return false;
-    }
-    ok = len == 0 || std::fread(out.data(), 1, out.size(), f) == out.size();
-  }
-  std::fclose(f);
-  if (!ok && err)
-    *err = "failed to read file";
-  return ok;
-}
-
-// Writes `path` via "<path>.tmp" + rename, so an existing file is replaced
-// in one step and a failed write leaves nothing half-written.
-inline bool writeFileAtomic(const std::string &path,
-                            const std::vector<uint8_t> &bytes,
-                            std::string *err) {
-  const std::string tmp = path + ".tmp";
-  FILE *f = openFile(tmp, true);
-  if (!f) {
-    if (err)
-      *err = "failed to create file";
-    return false;
-  }
-  bool ok = bytes.empty() ||
-            std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-  ok = std::fflush(f) == 0 && ok;
-  ok = std::fclose(f) == 0 && ok;
-#if defined(_WIN32)
-  const std::wstring wtmp = toWide(tmp);
-  if (ok)
-    ok = MoveFileExW(wtmp.c_str(), toWide(path).c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-  if (!ok)
-    _wremove(wtmp.c_str());
-#else
-  if (ok)
-    ok = std::rename(tmp.c_str(), path.c_str()) == 0;
-  if (!ok)
-    std::remove(tmp.c_str());
-#endif
-  if (!ok && err)
-    *err = "failed to write file";
-  return ok;
-}
-
-// True when every pixel's alpha is fully opaque.
-inline bool isOpaque(const ImageBuffer &img) {
-  const bool wide = img.format == PixelFormat::RGBA16_UNORM;
-  for (uint32_t y = 0; y < img.height; ++y) {
-    const std::byte *row = img.row(y);
-    if (wide) {
-      for (uint32_t x = 0; x < img.width; ++x) {
-        uint16_t a;
-        std::memcpy(&a, row + (static_cast<size_t>(x) * 4 + 3) * 2, 2);
-        if (a != 0xFFFF)
-          return false;
-      }
-    } else {
-      for (uint32_t x = 0; x < img.width; ++x)
-        if (static_cast<uint8_t>(row[static_cast<size_t>(x) * 4 + 3]) != 0xFF)
-          return false;
-    }
-  }
-  return true;
-}
-
-// Walks every chunk of a PNG held in memory and checks the file is whole:
-// each chunk's data and CRC are present and correct, there is at least one
-// IDAT, and the last chunk is IEND. (The signature and IHDR were already
-// checked by probePng.) libpng enforces most of this itself; WIC does not, so
-// this runs before either decoder, which also makes the two agree.
-inline bool validatePngChunks(const uint8_t *d, size_t n, std::string *err) {
-  auto fail = [&](const char *msg) {
-    if (err)
-      *err = msg;
-    return false;
-  };
-  size_t off = 8;
-  bool sawIdat = false, sawEnd = false;
-  while (off + 12 <= n) {
-    const uint64_t len = be32(d + off);
-    if (len > 0x7FFFFFFFull)
-      return fail("PNG chunk length is invalid");
-    if (off + 12 + len > n)
-      return fail("PNG is truncated");
-    const uint8_t *type =
-        d + off + 4; // type and data are contiguous: one CRC run
-    if (crc32(type, static_cast<size_t>(4 + len)) != be32(d + off + 8 + len))
-      return fail("PNG is corrupt (chunk CRC mismatch)");
-    if (std::memcmp(type, "IDAT", 4) == 0)
-      sawIdat = true;
-    if (std::memcmp(type, "IEND", 4) == 0) {
-      sawEnd = true;
-      break;
-    }
-    off += 12 + static_cast<size_t>(len);
-  }
-  if (!sawEnd)
-    return fail("PNG is truncated");
-  if (!sawIdat)
-    return fail("PNG has no image data");
-  return true;
-}
-
-// Alpha composited over white, rounded: exact for a == 255.
-inline uint8_t overWhite(uint8_t c, uint8_t a) {
-  return static_cast<uint8_t>(
-      (static_cast<unsigned>(c) * a + 255u * (255u - a) + 127u) / 255u);
-}
-
-// One RGBA8 row -> packed 8-bit colour, RGB or BGR (WIC wants BGR), with the
-// alpha composited over white or ignored. The one place JPEG rows are made,
-// for both backends.
-inline void packRowRgb(const uint8_t *src, uint32_t w, bool flatten, bool bgr,
-                       uint8_t *dst) {
-  for (uint32_t x = 0; x < w; ++x, src += 4, dst += 3) {
-    const uint8_t a = src[3];
-    const bool blend = flatten && a != 255;
-    const uint8_t r = blend ? overWhite(src[0], a) : src[0];
-    const uint8_t g = blend ? overWhite(src[1], a) : src[1];
-    const uint8_t b = blend ? overWhite(src[2], a) : src[2];
-    dst[0] = bgr ? b : r;
-    dst[1] = g;
-    dst[2] = bgr ? r : b;
-  }
-}
-
-inline bool wantFullChroma(const JpegEncodeOptions &o) {
-  return o.chroma == JpegChroma::S444 ||
-         (o.chroma == JpegChroma::Auto && o.quality >= 90);
-}
-
-inline bool checkEncodable(const ImageBuffer &img, bool jpeg,
-                           std::string *err) {
-  auto fail = [&](const char *msg) {
-    if (err)
-      *err = msg;
-    return false;
-  };
-  if (!img.valid() || img.empty())
-    return fail("image is empty or invalid");
-  if (jpeg) {
-    if (img.format != PixelFormat::RGBA8_UNORM)
-      return fail(
-          "JPEG needs an RGBA8_UNORM image (convert with convertImage first)");
-    if (!jpegSizeOk(img.width, img.height))
-      return fail("JPEG can't hold a picture this size");
-  } else {
-    if (img.format != PixelFormat::RGBA8_UNORM &&
-        img.format != PixelFormat::RGBA16_UNORM)
-      return fail("PNG needs an RGBA8_UNORM or RGBA16_UNORM image (convert "
-                  "with convertImage first)");
-    if (img.width > 0x7FFFFFFFu || img.height > 0x7FFFFFFFu)
-      return fail("image is too large for PNG");
-  }
-  return true;
-}
-
-// Per-platform codecs (defined below in the Windows / Linux branches). The
-// public functions have already validated their arguments.
-// Decodes `data` (already probed and validated) into the memory `alloc`
-// returns.
-inline bool decodeBackendInto(const uint8_t *data, size_t size,
-                              const ImageInfo &info, bool to8bit,
-                              const ImageAllocFn &alloc, std::string *err);
-inline bool encodePngBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                             const PngEncodeOptions &opt, std::string *err);
-inline bool encodeJpegBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                              const JpegEncodeOptions &opt, std::string *err);
-} // namespace codec_detail
-
-std::optional<ImageInfo> probeMemory(const uint8_t *data, size_t size,
-                                     std::string *errorOut) {
-  if (!data || size == 0) {
-    if (errorOut)
-      *errorOut = "empty buffer";
-    return std::nullopt;
-  }
-  return codec_detail::probeSource(codec_detail::MemSource{data, size},
-                                   errorOut);
-}
-
-std::optional<ImageInfo> probeFile(const std::string &path,
-                                   std::string *errorOut) {
-  FILE *f = codec_detail::openFile(path, false);
-  if (!f) {
-    if (errorOut)
-      *errorOut = "failed to open file";
-    return std::nullopt;
-  }
-  uint64_t len = 0;
-  std::optional<ImageInfo> info;
-  if (codec_detail::fileLength(f, len))
-    info =
-        codec_detail::probeSource(codec_detail::FileSource{f, len}, errorOut);
-  else if (errorOut)
-    *errorOut = "failed to read file";
-  std::fclose(f);
-  return info;
-}
-
-namespace codec_detail {
-// Copies a decoded buffer into the caller's memory, narrowing 16 -> 8 bits when
-// asked (the rule is (v + 128) / 257, the same as convertImage). This is how a
-// backend that has to decode to an ImageBuffer first (the libpng fallback when
-// LITEUI_NO_PNG_SCALE16 is set) fills decodeXxxInto's storage; the WIC backend
-// and the normal libpng / libjpeg path write there directly and do not use it.
-inline bool copyBufferInto(const ImageBuffer &b, bool to8bit,
-                           const ImageAllocFn &alloc, std::string *err) {
-  const bool narrow = to8bit && b.format == PixelFormat::RGBA16_UNORM;
-  const PixelFormat f = narrow ? PixelFormat::RGBA8_UNORM : b.format;
-  std::byte *dst = nullptr;
-  try {
-    dst = alloc(b.width, b.height, f);
-  } catch (const std::exception &) {
-    dst = nullptr;
-  }
-  if (!dst) {
-    if (err)
-      *err = "out of memory";
-    return false;
-  }
-  const size_t rowBytes = static_cast<size_t>(b.width) * bytesPerPixel(f);
-  const size_t samples = static_cast<size_t>(b.width) * 4;
-  for (uint32_t y = 0; y < b.height; ++y) {
-    const std::byte *s = b.row(y);
-    std::byte *d = dst + static_cast<size_t>(y) * rowBytes;
-    if (!narrow) {
-      std::memcpy(d, s, rowBytes);
-    } else {
-      for (size_t i = 0; i < samples; ++i) {
-        uint16_t v;
-        std::memcpy(&v, s + i * 2, 2);
-        d[i] = static_cast<std::byte>((v + 128u) / 257u);
-      }
-    }
-  }
-  return true;
-}
-} // namespace codec_detail
-
-bool decodeMemoryInto(const uint8_t *data, size_t size,
-                      const ImageAllocFn &alloc, std::string *errorOut,
-                      const DecodeOptions &options) {
-  try {
-    if (!alloc) {
-      if (errorOut)
-        *errorOut = "no allocator";
-      return false;
-    }
-    auto info = probeMemory(data, size, errorOut);
-    if (!info)
-      return false;
-    if (info->truncated) {
-      if (errorOut)
-        *errorOut = "PNG is truncated";
-      return false;
-    }
-    if (info->format == ImageFileFormat::Png &&
-        !codec_detail::validatePngChunks(data, size, errorOut))
-      return false;
-    return codec_detail::decodeBackendInto(data, size, *info, options.to8bit,
-                                           alloc, errorOut);
-  } catch (const std::exception &e) {
-    if (errorOut)
-      *errorOut = std::string("decode failed: ") + e.what();
-    return false;
-  }
-}
-
-bool decodeFileInto(const std::string &path, const ImageAllocFn &alloc,
-                    std::string *errorOut, const DecodeOptions &options) {
-  // The whole file is read into memory first: both libpng and WIC then decode
-  // from one buffer, and the same code path serves decodeMemoryInto.
-  std::vector<uint8_t> bytes;
-  try {
-    if (!codec_detail::readFileBytes(path, bytes, errorOut))
-      return false;
-  } catch (const std::exception &e) {
-    if (errorOut)
-      *errorOut = std::string("read failed: ") + e.what();
-    return false;
-  }
-  if (bytes.empty()) {
-    if (errorOut)
-      *errorOut = "empty file";
-    return false;
-  }
-  return decodeMemoryInto(bytes.data(), bytes.size(), alloc, errorOut, options);
-}
-
-std::optional<ImageBuffer> decodeMemoryBuffer(const uint8_t *data, size_t size,
-                                              std::string *errorOut,
-                                              const DecodeOptions &options) {
-  std::optional<ImageBuffer> out;
-  auto alloc = [&out](uint32_t w, uint32_t h, PixelFormat f) -> std::byte * {
-    out = ImageBuffer::create(w, h, f);
-    return out ? out->pixels.data() : nullptr;
-  };
-  if (!decodeMemoryInto(data, size, alloc, errorOut, options))
-    return std::nullopt;
-  return out;
-}
-
-std::optional<ImageBuffer> decodeFileBuffer(const std::string &path,
-                                            std::string *errorOut,
-                                            const DecodeOptions &options) {
-  std::optional<ImageBuffer> out;
-  auto alloc = [&out](uint32_t w, uint32_t h, PixelFormat f) -> std::byte * {
-    out = ImageBuffer::create(w, h, f);
-    return out ? out->pixels.data() : nullptr;
-  };
-  if (!decodeFileInto(path, alloc, errorOut, options))
-    return std::nullopt;
-  return out;
-}
-
-// ---- The 8-bit API: thin wrappers over decodeFileInto
-// ------------------------- decodeFile / decodeMemory used to be two more
-// decoders per platform (WIC on Windows; libpng + libjpeg, chosen by file
-// EXTENSION, on Linux). They are now wrappers: decodeFileInto /
-// decodeMemoryInto decode (so every check those make applies: the format comes
-// from the content, a truncated PNG or one with a bad chunk CRC is refused),
-// straight into the CanvasImage's own pixels, with DecodeOptions::to8bit so a
-// 16-bit PNG is narrowed to the nearest byte, (v + 128) / 257, the rule
-// convertImage uses (the old Linux decoder cut the low byte off; WIC rounded).
-namespace codec_detail {
-// Decodes into a CanvasImage (always RGBA8: the caller asked for to8bit).
-template <class Run>
-inline std::optional<CanvasImage> decodeToCanvas(Run &&run, std::string *err) {
-  std::optional<CanvasImage> img;
-  bool tooLarge = false;
-  auto alloc = [&](uint32_t w, uint32_t h, PixelFormat f) -> std::byte * {
-    constexpr uint32_t kMax =
-        static_cast<uint32_t>(std::numeric_limits<int>::max());
-    if (f != PixelFormat::RGBA8_UNORM)
-      return nullptr;
-    if (w > kMax || h > kMax) {
-      tooLarge = true;
-      return nullptr;
-    }
-    try {
-      img.emplace(static_cast<int>(w), static_cast<int>(h));
-    } catch (const std::exception &) {
-      return nullptr;
-    }
-    return reinterpret_cast<std::byte *>(img->pixels.data());
-  };
-  DecodeOptions options;
-  options.to8bit = true;
-  if (!run(ImageAllocFn(alloc), options)) {
-    if (tooLarge && err)
-      *err = "image is too large";
-    return std::nullopt;
-  }
-  return img;
-}
-} // namespace codec_detail
-
-std::optional<CanvasImage> decodeMemory(const uint8_t *data, size_t size,
-                                        std::string *errorOut) {
-  return codec_detail::decodeToCanvas(
-      [&](const ImageAllocFn &alloc, const DecodeOptions &opt) {
-        return decodeMemoryInto(data, size, alloc, errorOut, opt);
-      },
-      errorOut);
-}
-
-std::optional<CanvasImage> decodeFile(const std::string &path,
-                                      std::string *errorOut) {
-  return codec_detail::decodeToCanvas(
-      [&](const ImageAllocFn &alloc, const DecodeOptions &opt) {
-        return decodeFileInto(path, alloc, errorOut, opt);
-      },
-      errorOut);
-}
-
-bool encodePngMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                     std::string *errorOut, const PngEncodeOptions &options) {
-  out.clear();
-  if (!codec_detail::checkEncodable(image, false, errorOut))
-    return false;
-  bool ok = false;
-  try {
-    ok = codec_detail::encodePngBackend(out, image, options, errorOut);
-  } catch (const std::exception &e) {
-    if (errorOut)
-      *errorOut = std::string("PNG encode failed: ") + e.what();
-  }
-  if (!ok)
-    out.clear();
-  return ok;
-}
-
-bool encodePng(const std::string &path, const ImageBuffer &image,
-               std::string *errorOut, const PngEncodeOptions &options) {
-  std::vector<uint8_t> bytes;
-  return encodePngMemory(bytes, image, errorOut, options) &&
-         codec_detail::writeFileAtomic(path, bytes, errorOut);
-}
-
-bool encodeJpegMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                      const JpegEncodeOptions &options, std::string *errorOut) {
-  out.clear();
-  if (!codec_detail::checkEncodable(image, true, errorOut))
-    return false;
-  JpegEncodeOptions opt = options;
-  opt.quality = std::clamp(opt.quality, 1, 100);
-  bool ok = false;
-  try {
-    ok = codec_detail::encodeJpegBackend(out, image, opt, errorOut);
-  } catch (const std::exception &e) {
-    if (errorOut)
-      *errorOut = std::string("JPEG encode failed: ") + e.what();
-  }
-  if (!ok)
-    out.clear();
-  return ok;
-}
-
-bool encodeJpegMemory(std::vector<uint8_t> &out, const ImageBuffer &image,
-                      int quality, std::string *errorOut) {
-  JpegEncodeOptions opt;
-  opt.quality = quality;
-  return encodeJpegMemory(out, image, opt, errorOut);
-}
-
-bool encodeJpeg(const std::string &path, const ImageBuffer &image,
-                const JpegEncodeOptions &options, std::string *errorOut) {
-  std::vector<uint8_t> bytes;
-  return encodeJpegMemory(bytes, image, options, errorOut) &&
-         codec_detail::writeFileAtomic(path, bytes, errorOut);
-}
-
-bool encodeJpeg(const std::string &path, const ImageBuffer &image, int quality,
-                std::string *errorOut) {
-  JpegEncodeOptions opt;
-  opt.quality = quality;
-  return encodeJpeg(path, image, opt, errorOut);
-}
-
-#if defined(_WIN32)
-
-// ---- Image files <-> ImageBuffer: WIC backend ------------------------------
-namespace codec_detail {
-// Minimal owning COM pointer (no ATL / WRL dependency).
-template <class T> struct ComRef {
-  T *p = nullptr;
-  ComRef() = default;
-  ComRef(const ComRef &) = delete;
-  ComRef &operator=(const ComRef &) = delete;
-  ~ComRef() { reset(); }
-  void reset() {
-    if (p) {
-      p->Release();
-      p = nullptr;
-    }
-  }
-  T **put() {
-    reset();
-    return &p;
-  }
-  T *get() const { return p; }
-  T *operator->() const { return p; }
-  explicit operator bool() const { return p != nullptr; }
-};
-
-// CoInitialize for the scope. S_OK and S_FALSE both need a matching
-// CoUninitialize; RPC_E_CHANGED_MODE (the host chose another apartment
-// model) is tolerated and needs none.
-struct WicCom {
-  HRESULT hr;
-  WicCom() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
-  ~WicCom() {
-    if (SUCCEEDED(hr))
-      CoUninitialize();
-  }
-  WicCom(const WicCom &) = delete;
-  WicCom &operator=(const WicCom &) = delete;
-};
-
-inline bool wicFactory(ComRef<IWICImagingFactory> &f, std::string *err) {
-  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(f.put()));
-  if (FAILED(hr)) {
-    if (err)
-      *err = "WIC: CoCreateInstance failed";
-    return false;
-  }
-  return true;
-}
-
-// Decodes straight into the caller's memory (see decodeFileInto), so a picture
-// is never held twice. The pixels come through a format converter to
-// straight-alpha RGBA: 32bppRGBA for 8-bit files, 64bppRGBA (16-bit UNORM per
-// channel) for a 16-bit PNG.
-//   * 8-bit file, or 16-bit file kept at 16 bits: one CopyPixels into `alloc`'s
-//     memory, no intermediate buffer.
-//   * 16-bit file with to8bit: WIC still produces 16-bit samples, but they are
-//     pulled in bands of about a megabyte and narrowed into the 8-bit storage
-//     with (v + 128) / 257 right here, so the full 16-bit picture never exists
-//     and the rounding is the library's own rule, not whatever WIC's converter
-//     would do for 64bppRGBA -> 32bppRGBA.
-// What WIC itself caches inside the decoder (e.g. an interlaced PNG) is outside
-// our control and not counted here.
-inline bool decodeBackendInto(const uint8_t *data, size_t size,
-                              const ImageInfo &info, bool to8bit,
-                              const ImageAllocFn &alloc, std::string *err) {
-  auto fail = [&](const char *msg) {
-    if (err)
-      *err = msg;
-    return false;
-  };
-  if (size > 0xFFFFFFFFull)
-    return fail("WIC: buffer too large");
-  const bool wide = info.bufferFormat() == PixelFormat::RGBA16_UNORM;
-  const bool narrow = wide && to8bit;
-  const PixelFormat outFmt =
-      (wide && !narrow) ? PixelFormat::RGBA16_UNORM : PixelFormat::RGBA8_UNORM;
-  const uint64_t outRow =
-      static_cast<uint64_t>(info.width) * bytesPerPixel(outFmt);
-  const uint64_t outBytes = outRow * info.height;
-  if (outRow > 0xFFFFFFFFull || outBytes > std::numeric_limits<size_t>::max())
-    return fail("WIC: image too large");
-  // The one-shot copy hands WIC a UINT byte count; the banded narrowing path
-  // has no such limit (each band is small).
-  if (!narrow && outBytes > 0xFFFFFFFFull)
-    return fail("WIC: image too large");
-
-  WicCom com;
-  ComRef<IWICImagingFactory> factory;
-  if (!wicFactory(factory, err))
-    return false;
-  // InitializeFromMemory wraps the buffer in place: `data` only has to
-  // outlive this call, which it does (decoding is synchronous).
-  ComRef<IWICStream> stream;
-  if (FAILED(factory->CreateStream(stream.put())) ||
-      FAILED(stream->InitializeFromMemory(const_cast<BYTE *>(data),
-                                          static_cast<DWORD>(size))))
-    return fail("WIC: InitializeFromMemory failed");
-  ComRef<IWICBitmapDecoder> decoder;
-  if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr,
-                                              WICDecodeMetadataCacheOnDemand,
-                                              decoder.put())))
-    return fail("WIC: failed to decode buffer (unrecognized format?)");
-  ComRef<IWICBitmapFrameDecode> frame;
-  if (FAILED(decoder->GetFrame(0, frame.put())))
-    return fail("WIC: file has no image frame");
-
-  // A 16-bit gray PNG: WIC's converter does not return the exact 16-bit values
-  // when widening 16bppGray to 64bppRGBA (every other 16-bit layout converts
-  // exactly). Read the gray plane in its native format and replicate it into
-  // RGB by hand instead.
-  WICPixelFormatGUID native = {};
-  const bool gray16 = wide && SUCCEEDED(frame->GetPixelFormat(&native)) &&
-                      IsEqualGUID(native, GUID_WICPixelFormat16bppGray);
-  ComRef<IWICFormatConverter> conv;
-  IWICBitmapSource *src = frame.get();
-  if (!gray16) {
-    if (FAILED(factory->CreateFormatConverter(conv.put())) ||
-        FAILED(conv->Initialize(
-            frame.get(),
-            wide ? GUID_WICPixelFormat64bppRGBA : GUID_WICPixelFormat32bppRGBA,
-            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
-      return fail("WIC: decode/convert failed");
-    src = conv.get();
-  }
-  UINT w = 0, h = 0;
-  if (FAILED(src->GetSize(&w, &h)) || w != info.width || h != info.height)
-    return fail("WIC: decoded size differs from the file header");
-
-  // Everything that can refuse the file has run: only now ask for the memory.
-  std::byte *dst = nullptr;
-  try {
-    dst = alloc(info.width, info.height, outFmt);
-  } catch (const std::exception &) {
-    dst = nullptr;
-  }
-  if (!dst)
-    return fail("out of memory");
-
-  if (!narrow && !gray16) {
-    if (FAILED(src->CopyPixels(nullptr, static_cast<UINT>(outRow),
-                               static_cast<UINT>(outBytes),
-                               reinterpret_cast<BYTE *>(dst))))
-      return fail("WIC: CopyPixels failed");
-    return true;
-  }
-
-  // Banded path: gray16 (replicate into RGB) and/or narrowing to 8 bits.
-  const size_t srcSamples = gray16 ? 1 : 4;
-  const size_t srcRow = static_cast<size_t>(w) * srcSamples * 2;
-  constexpr size_t kBandBytes = size_t(1) << 20;
-  const UINT bandRows = static_cast<UINT>(
-      std::clamp<size_t>(kBandBytes / srcRow, 1, std::max<UINT>(h, 1)));
-  std::vector<uint16_t> band(static_cast<size_t>(bandRows) * w * srcSamples);
-  auto narrow8 = [](uint16_t v) {
-    return static_cast<uint8_t>((v + 128u) / 257u);
-  };
-  for (UINT y0 = 0; y0 < h; y0 += bandRows) {
-    const UINT n = std::min(bandRows, h - y0);
-    const WICRect rc = {0, static_cast<INT>(y0), static_cast<INT>(w),
-                        static_cast<INT>(n)};
-    if (FAILED(src->CopyPixels(&rc, static_cast<UINT>(srcRow),
-                               static_cast<UINT>(srcRow * n),
-                               reinterpret_cast<BYTE *>(band.data()))))
-      return fail("WIC: CopyPixels failed");
-    for (UINT r = 0; r < n; ++r) {
-      const uint16_t *s = &band[static_cast<size_t>(r) * w * srcSamples];
-      std::byte *d =
-          dst + static_cast<size_t>(y0 + r) * static_cast<size_t>(outRow);
-      if (narrow && !gray16) {
-        uint8_t *d8 = reinterpret_cast<uint8_t *>(d);
-        for (size_t i = 0, e = static_cast<size_t>(w) * 4; i < e; ++i)
-          d8[i] = narrow8(s[i]);
-      } else if (narrow) { // gray16 -> RGBA8
-        uint8_t *d8 = reinterpret_cast<uint8_t *>(d);
-        for (UINT x = 0; x < w; ++x) {
-          const uint8_t g = narrow8(s[x]);
-          d8[x * 4 + 0] = d8[x * 4 + 1] = d8[x * 4 + 2] = g;
-          d8[x * 4 + 3] = 0xFF;
-        }
-      } else { // gray16 -> RGBA16
-        for (UINT x = 0; x < w; ++x) {
-          const uint16_t px[4] = {s[x], s[x], s[x], 0xFFFF};
-          std::memcpy(d + static_cast<size_t>(x) * 8, px, 8);
-        }
-      }
-    }
-  }
-  return true;
-}
-
-// Encodes `bmp` (pixel layout srcFmt) with the given container encoder into
-// memory, writing it as pixel format dstFmt (a converter is inserted when
-// they differ, e.g. RGBA -> BGR, which also drops the alpha). jpegQuality is
-// 0..1 for WIC's ImageQuality property, negative for PNG; jpegSubsampling is a
-// WICJpegYCrCbSubsampling value, 0 to leave WIC's default. The properties are
-// best effort: an encoder that rejects one is not an error.
-inline bool wicEncodeBitmap(IWICImagingFactory *factory, const GUID &container,
-                            IWICBitmap *bmp, UINT width, UINT height,
-                            const GUID &srcFmt, const GUID &dstFmt,
-                            float jpegQuality, int jpegSubsampling,
-                            std::vector<uint8_t> &out, std::string *err) {
-  auto fail = [&](const char *msg) {
-    if (err)
-      *err = msg;
-    return false;
-  };
-  ComRef<IStream> stream;
-  if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put())))
-    return fail("WIC: CreateStreamOnHGlobal failed");
-  ComRef<IWICBitmapEncoder> enc;
-  if (FAILED(factory->CreateEncoder(container, nullptr, enc.put())) ||
-      FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache)))
-    return fail("WIC: could not create the encoder");
-  ComRef<IWICBitmapFrameEncode> frame;
-  ComRef<IPropertyBag2> props;
-  if (FAILED(enc->CreateNewFrame(frame.put(), props.put())))
-    return fail("WIC: CreateNewFrame failed");
-  if (props && jpegQuality >= 0.0f) {
-    PROPBAG2 opt;
-    ZeroMemory(&opt, sizeof opt);
-    opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-    VARIANT v;
-    ZeroMemory(&v, sizeof v);
-    v.vt = VT_R4;
-    v.fltVal = jpegQuality;
-    props->Write(1, &opt, &v);
-  }
-  if (props && jpegSubsampling != 0) {
-    PROPBAG2 opt;
-    ZeroMemory(&opt, sizeof opt);
-    opt.pstrName = const_cast<LPOLESTR>(L"JpegYCrCbSubsampling");
-    VARIANT v;
-    ZeroMemory(&v, sizeof v);
-    v.vt = VT_UI1;
-    v.bVal = static_cast<BYTE>(jpegSubsampling);
-    props->Write(1, &opt, &v);
-  }
-  if (FAILED(frame->Initialize(props.get())) ||
-      FAILED(frame->SetSize(width, height)))
-    return fail("WIC: frame setup failed");
-  WICPixelFormatGUID pf = dstFmt;
-  if (FAILED(frame->SetPixelFormat(&pf)))
-    return fail("WIC: SetPixelFormat failed");
-  IWICBitmapSource *source = bmp;
-  ComRef<IWICFormatConverter> conv;
-  if (!IsEqualGUID(pf, srcFmt)) {
-    if (FAILED(factory->CreateFormatConverter(conv.put())) ||
-        FAILED(conv->Initialize(bmp, pf, WICBitmapDitherTypeNone, nullptr, 0.0,
-                                WICBitmapPaletteTypeCustom)))
-      return fail("WIC: pixel format conversion failed");
-    source = conv.get();
-  }
-  if (FAILED(frame->WriteSource(source, nullptr)) || FAILED(frame->Commit()) ||
-      FAILED(enc->Commit()))
-    return fail("WIC: encoding failed");
-
-  STATSTG st;
-  ZeroMemory(&st, sizeof st);
-  if (FAILED(stream->Stat(&st, STATFLAG_NONAME)))
-    return fail("WIC: could not size the output");
-  const ULONGLONG n = st.cbSize.QuadPart;
-  LARGE_INTEGER zero;
-  zero.QuadPart = 0;
-  if (n == 0 || n > 0xFFFFFFFFull ||
-      FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)))
-    return fail("WIC: encoder produced no data");
-  out.resize(static_cast<size_t>(n));
-  ULONG got = 0;
-  if (FAILED(stream->Read(out.data(), static_cast<ULONG>(n), &got)) || got != n)
-    return fail("WIC: could not read back the output");
-  return true;
-}
-
-inline bool encodePngBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                             const PngEncodeOptions &opt, std::string *err) {
-  const bool wide = img.format == PixelFormat::RGBA16_UNORM;
-  const bool rgb = opt.dropOpaqueAlpha && isOpaque(img);
-  const GUID &src =
-      wide ? GUID_WICPixelFormat64bppRGBA : GUID_WICPixelFormat32bppRGBA;
-  const GUID &dst =
-      wide ? (rgb ? GUID_WICPixelFormat48bppRGB : GUID_WICPixelFormat64bppRGBA)
-           : (rgb ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA);
-  if (img.pixels.size() > 0xFFFFFFFFull) {
-    if (err)
-      *err = "WIC: image too large";
-    return false;
-  }
-  WicCom com;
-  ComRef<IWICImagingFactory> factory;
-  if (!wicFactory(factory, err))
-    return false;
-  ComRef<IWICBitmap> bmp; // copies the pixels
-  if (FAILED(factory->CreateBitmapFromMemory(
-          img.width, img.height, src, static_cast<UINT>(img.rowStride),
-          static_cast<UINT>(img.pixels.size()),
-          const_cast<BYTE *>(reinterpret_cast<const BYTE *>(img.pixels.data())),
-          bmp.put()))) {
-    if (err)
-      *err = "WIC: CreateBitmapFromMemory failed";
-    return false;
-  }
-  return wicEncodeBitmap(factory.get(), GUID_ContainerFormatPng, bmp.get(),
-                         img.width, img.height, src, dst, -1.0f, 0, out, err);
-}
-
-// JPEG: the colour is packed straight into a 24bpp BGR WIC bitmap (alpha
-// already flattened or dropped by packRowRgb), so there is one copy of the
-// picture, not two, and no format converter is needed.
-inline bool encodeJpegBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                              const JpegEncodeOptions &opt, std::string *err) {
-  auto fail = [&](const char *msg) {
-    if (err)
-      *err = msg;
-    return false;
-  };
-  WicCom com;
-  ComRef<IWICImagingFactory> factory;
-  if (!wicFactory(factory, err))
-    return false;
-  ComRef<IWICBitmap> bmp;
-  if (FAILED(factory->CreateBitmap(img.width, img.height,
-                                   GUID_WICPixelFormat24bppBGR,
-                                   WICBitmapCacheOnLoad, bmp.put())))
-    return fail("WIC: CreateBitmap failed");
-  {
-    WICRect rc = {0, 0, static_cast<INT>(img.width),
-                  static_cast<INT>(img.height)};
-    ComRef<IWICBitmapLock>
-        lock; // released at the end of this block, before encoding
-    if (FAILED(bmp->Lock(&rc, WICBitmapLockWrite, lock.put())))
-      return fail("WIC: could not lock the bitmap");
-    UINT stride = 0, size = 0;
-    BYTE *dst = nullptr;
-    if (FAILED(lock->GetStride(&stride)) ||
-        FAILED(lock->GetDataPointer(&size, &dst)) || !dst)
-      return fail("WIC: could not address the bitmap");
-    for (uint32_t y = 0; y < img.height; ++y)
-      packRowRgb(reinterpret_cast<const uint8_t *>(img.row(y)), img.width,
-                 opt.alpha == JpegAlpha::FlattenOverWhite, /*bgr=*/true,
-                 dst + static_cast<size_t>(y) * stride);
-  }
-  return wicEncodeBitmap(factory.get(), GUID_ContainerFormatJpeg, bmp.get(),
-                         img.width, img.height, GUID_WICPixelFormat24bppBGR,
-                         GUID_WICPixelFormat24bppBGR,
-                         static_cast<float>(opt.quality) / 100.0f,
-                         wantFullChroma(opt) ? WICJpegYCrCbSubsampling444
-                                             : WICJpegYCrCbSubsampling420,
-                         out, err);
-}
-} // namespace codec_detail
-
-#else // Linux
-
-namespace detail {
-
-// Read-callback state for libpng's png_set_read_fn — tracks how far
-// we've consumed into the caller's buffer.
-struct PngMemReader {
-  const uint8_t *data;
-  size_t size, offset = 0;
-};
-inline void pngMemRead(png_structp png, png_bytep out, png_size_t count) {
-  auto *r = static_cast<PngMemReader *>(png_get_io_ptr(png));
-  if (r->offset + count > r->size) {
-    png_error(png, "liteui: PNG read past end of buffer");
-    return;
-  }
-  std::memcpy(out, r->data + r->offset, count);
-  r->offset += count;
-}
-
-// Custom error manager so a corrupt/truncated JPEG returns nullopt instead
-// of libjpeg's default error_exit calling exit() and killing the process.
-// Mirrors the setjmp/longjmp escape libpng uses via png_jmpbuf above.
-struct JpegErrorMgr {
-  jpeg_error_mgr pub; // must be first member — libjpeg treats this struct
-                      // as a jpeg_error_mgr* via reinterpret_cast
-  jmp_buf escape;
-  std::string message;
-};
-
-inline void jpegErrorExit(j_common_ptr cinfo) {
-  auto *err = reinterpret_cast<JpegErrorMgr *>(cinfo->err);
-  char buf[JMSG_LENGTH_MAX];
-  (*cinfo->err->format_message)(cinfo, buf);
-  err->message = buf;
-  longjmp(err->escape, 1);
-}
-
-} // namespace detail
-
-// ---- Image files <-> ImageBuffer: libpng / libjpeg backend -----------------
-namespace codec_detail {
-// libpng's default handlers print to stderr. These keep the message for the
-// caller instead (warnings are dropped) and jump back to the setjmp point.
-struct PngDiag {
-  char message[192];
-};
-inline void pngErrorFn(png_structp png, png_const_charp msg) {
-  if (auto *d = static_cast<PngDiag *>(png_get_error_ptr(png)))
-    std::snprintf(d->message, sizeof d->message, "%s", msg ? msg : "");
-  png_longjmp(png, 1);
-}
-inline void pngWarningFn(png_structp, png_const_charp) {}
-inline std::string pngMessage(const PngDiag &d, const char *fallback) {
-  return d.message[0] ? std::string("PNG: ") + d.message
-                      : std::string(fallback);
-}
-
-// libpng can narrow 16 -> 8 bits while reading (png_set_scale_16, libpng
-// >= 1.5.4). LITEUI_NO_PNG_SCALE16 turns that off, which makes
-// decodeBackendInto narrow after the read instead (the tests use it to check
-// that path).
-#if defined(PNG_READ_SCALE_16_TO_8_SUPPORTED) && !defined(LITEUI_NO_PNG_SCALE16)
-#define LITEUI_HAS_PNG_SCALE16 1
-#endif
-
-// PNG -> the caller's memory (see decodeMemoryInto). 16-bit files stay 16-bit
-// (RGBA16_UNORM) unless `to8bit` is set, in which case libpng narrows them
-// while it reads (png_set_scale_16, the same (v + 128) / 257 as convertImage)
-// and the delivered format is RGBA8_UNORM; everything else is delivered as
-// RGBA8. `info` is the already-probed header.
-inline bool decodePngInto(const uint8_t *data, size_t size,
-                          const ImageInfo &info, bool to8bit,
-                          const ImageAllocFn &alloc, std::string *err) {
-  // Everything with a destructor is declared BEFORE setjmp: libpng reports
-  // errors by longjmp, which skips the destructors of anything created after
-  // it (that would leak a whole picture).
-  std::vector<png_bytep> rows;
-  PngDiag diag = {};
-
-  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &diag,
-                                           pngErrorFn, pngWarningFn);
-  png_infop pinfo = png ? png_create_info_struct(png) : nullptr;
-  if (!png || !pinfo) {
-    if (png)
-      png_destroy_read_struct(&png, pinfo ? &pinfo : nullptr, nullptr);
-    if (err)
-      *err = "libpng init failed";
-    return false;
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &pinfo, nullptr);
-    if (err)
-      *err = pngMessage(diag, "libpng decode error");
-    return false;
-  }
-
-  detail::PngMemReader reader{data, size};
-  png_set_read_fn(png, &reader, detail::pngMemRead);
-  png_read_info(png, pinfo);
-
-  const png_uint_32 w = png_get_image_width(png, pinfo);
-  const png_uint_32 h = png_get_image_height(png, pinfo);
-  const int bitDepth = png_get_bit_depth(png, pinfo);
-  const int colorType = png_get_color_type(png, pinfo);
-
-  // Narrow while reading when asked (so the 16-bit picture is never held).
-  // Without png_set_scale_16, decodeBackendInto reads the file at 16 bits and
-  // narrows afterwards (to8bit is then false here).
-  bool narrowedByPng = false;
-#ifdef LITEUI_HAS_PNG_SCALE16
-  if (to8bit && bitDepth == 16) {
-    png_set_scale_16(png);
-    narrowedByPng = true;
-  }
-#endif
-  const bool wide =
-      info.bufferFormat() == PixelFormat::RGBA16_UNORM && !narrowedByPng;
-  const PixelFormat fmt =
-      wide ? PixelFormat::RGBA16_UNORM : PixelFormat::RGBA8_UNORM;
-
-  // Normalize every PNG variant to straight RGBA.
-  if (colorType == PNG_COLOR_TYPE_PALETTE)
-    png_set_palette_to_rgb(png);
-  if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8)
-    png_set_expand_gray_1_2_4_to_8(png);
-  if (png_get_valid(png, pinfo, PNG_INFO_tRNS))
-    png_set_tRNS_to_alpha(png);
-  if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY ||
-      colorType == PNG_COLOR_TYPE_PALETTE)
-    png_set_filler(png, wide ? 0xFFFF : 0xFF, PNG_FILLER_AFTER);
-  if (colorType == PNG_COLOR_TYPE_GRAY ||
-      colorType == PNG_COLOR_TYPE_GRAY_ALPHA)
-    png_set_gray_to_rgb(png);
-  png_set_interlace_handling(png);
-  png_read_update_info(png, pinfo);
-
-  const size_t bpp = wide ? 8 : 4;
-  bool good = w == info.width && h == info.height &&
-              png_get_rowbytes(png, pinfo) == static_cast<size_t>(w) * bpp;
-  std::byte *dst = nullptr;
-  if (good) {
-    try { // an exception must not cross libpng's frames or skip the cleanup
-      dst = alloc(w, h, fmt);
-    } catch (const std::exception &) {
-      dst = nullptr;
-    }
-    if (!dst) {
-      png_destroy_read_struct(&png, &pinfo, nullptr);
-      if (err)
-        *err = "out of memory";
-      return false;
-    }
-    rows.resize(h);
-    for (png_uint_32 y = 0; y < h; ++y)
-      rows[y] =
-          reinterpret_cast<png_bytep>(dst + static_cast<size_t>(y) * w * bpp);
-    png_read_image(png, rows.data());
-  }
-  png_destroy_read_struct(&png, &pinfo, nullptr);
-  if (!good) {
-    if (err)
-      *err = "unexpected PNG layout";
-    return false;
-  }
-
-  if (wide) {
-    // libpng hands 16-bit samples over big-endian; make them native. Written
-    // as byte assembly + memcpy, so it is right on either endianness.
-    const size_t samples = static_cast<size_t>(w) * 4;
-    for (png_uint_32 y = 0; y < h; ++y) {
-      uint8_t *p =
-          reinterpret_cast<uint8_t *>(dst + static_cast<size_t>(y) * w * bpp);
-      for (size_t i = 0; i < samples; ++i, p += 2) {
-        const uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]);
-        std::memcpy(p, &v, 2);
-      }
-    }
-  }
-  return true;
-}
-
-// JPEG -> RGBA8 in the caller's memory (gray is replicated, alpha is opaque).
-inline bool decodeJpegInto(const uint8_t *data, size_t size,
-                           const ImageAllocFn &alloc, std::string *err) {
-  std::vector<unsigned char> row; // declared before setjmp, see decodePngInto
-
-  jpeg_decompress_struct cinfo;
-  detail::JpegErrorMgr jerr;
-  cinfo.err = jpeg_std_error(&jerr.pub);
-  jerr.pub.error_exit = detail::jpegErrorExit;
-  jerr.pub.output_message = [](j_common_ptr) {
-  }; // warnings (corrupt data etc.) must not spam stderr
-  if (setjmp(jerr.escape)) {
-    jpeg_destroy_decompress(&cinfo);
-    if (err)
-      *err = jerr.message;
-    return false;
-  }
-
-  jpeg_create_decompress(&cinfo);
-  jpeg_mem_src(&cinfo, const_cast<unsigned char *>(data),
-               static_cast<unsigned long>(size));
-  jpeg_read_header(&cinfo, TRUE);
-  // Ask for gray or RGB explicitly. libjpeg cannot convert CMYK/YCCK to RGB;
-  // such a file raises its "unsupported color conversion" error here.
-  cinfo.out_color_space = cinfo.num_components == 1 ? JCS_GRAYSCALE : JCS_RGB;
-  jpeg_start_decompress(&cinfo);
-
-  const int w = static_cast<int>(cinfo.output_width);
-  const int h = static_cast<int>(cinfo.output_height);
-  const int channels = cinfo.output_components; // 1 or 3
-  std::byte *out = nullptr;
-  try { // an exception must not cross libjpeg's frames or skip the cleanup
-    out = alloc(static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-                PixelFormat::RGBA8_UNORM);
-  } catch (const std::exception &) {
-    out = nullptr;
-  }
-  if (!out) {
-    jpeg_destroy_decompress(&cinfo);
-    if (err)
-      *err = "out of memory";
-    return false;
-  }
-  row.resize(static_cast<size_t>(w) * channels);
-  unsigned char *rowPtr = row.data();
-  while (cinfo.output_scanline < cinfo.output_height) {
-    const int y = static_cast<int>(cinfo.output_scanline);
-    jpeg_read_scanlines(&cinfo, &rowPtr, 1);
-    uint8_t *dst = reinterpret_cast<uint8_t *>(out) +
-                   static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
-    for (int x = 0; x < w; ++x) {
-      if (channels == 1)
-        dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = row[x];
-      else {
-        dst[x * 4 + 0] = row[x * 3 + 0];
-        dst[x * 4 + 1] = row[x * 3 + 1];
-        dst[x * 4 + 2] = row[x * 3 + 2];
-      }
-      dst[x * 4 + 3] = 255; // JPEG carries no alpha channel
-    }
-  }
-  jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
-  return true;
-}
-
-inline bool decodeBackendInto(const uint8_t *data, size_t size,
-                              const ImageInfo &info, bool to8bit,
-                              const ImageAllocFn &alloc, std::string *err) {
-#ifndef LITEUI_HAS_PNG_SCALE16
-  if (to8bit && info.format == ImageFileFormat::Png && info.bitDepth == 16) {
-    std::optional<ImageBuffer> wide;
-    auto keep = [&wide](uint32_t w, uint32_t h, PixelFormat f) -> std::byte * {
-      wide = ImageBuffer::create(w, h, f);
-      return wide ? wide->pixels.data() : nullptr;
-    };
-    if (!decodePngInto(data, size, info, false, keep, err))
-      return false;
-    return copyBufferInto(*wide, true, alloc, err);
-  }
-#endif
-  if (info.format == ImageFileFormat::Png)
-    return decodePngInto(data, size, info, to8bit, alloc, err);
-  return decodeJpegInto(data, size, alloc, err);
-}
-
-// libpng write callback appending to a vector. An allocation failure must
-// not throw through libpng's C frames, so it is turned into png_error.
-struct PngMemWriter {
-  std::vector<uint8_t> *out;
-};
-inline void pngMemWrite(png_structp png, png_bytep data, png_size_t n) {
-  auto *w = static_cast<PngMemWriter *>(png_get_io_ptr(png));
-  bool ok = true;
-  try {
-    w->out->insert(w->out->end(), data, data + n);
-  } catch (...) {
-    ok = false;
-  }
-  if (!ok)
-    png_error(png, "liteui: out of memory");
-}
-inline void pngMemFlush(png_structp) {}
-
-// Feeds the image to libpng row by row. Kept out of encodePngBackend so no
-// local of the setjmp-ing function is live across a possible longjmp.
-struct PngLayout {
-  bool wide; // 16 bits per channel
-  bool rgb;  // no alpha channel written
-};
-inline void writePngRows(png_structp png, const ImageBuffer &img,
-                         const PngLayout &layout) {
-  const bool wide = layout.wide, rgb = layout.rgb;
-  const int channels = rgb ? 3 : 4;
-  std::vector<uint8_t> rowBuf(static_cast<size_t>(img.width) * channels *
-                              (wide ? 2 : 1));
-  for (uint32_t y = 0; y < img.height; ++y) {
-    const uint8_t *src = reinterpret_cast<const uint8_t *>(img.row(y));
-    if (!wide) {
-      if (!rgb)
-        std::memcpy(rowBuf.data(), src, rowBuf.size());
-      else
-        for (uint32_t x = 0; x < img.width; ++x)
-          std::memcpy(&rowBuf[static_cast<size_t>(x) * 3],
-                      src + static_cast<size_t>(x) * 4, 3);
-    } else {
-      // native 16-bit samples -> big-endian bytes (PNG's byte order)
-      uint8_t *d = rowBuf.data();
-      for (uint32_t x = 0; x < img.width; ++x)
-        for (int c = 0; c < channels; ++c, d += 2) {
-          uint16_t v;
-          std::memcpy(&v, src + (static_cast<size_t>(x) * 4 + c) * 2, 2);
-          d[0] = static_cast<uint8_t>(v >> 8);
-          d[1] = static_cast<uint8_t>(v & 0xFF);
-        }
-    }
-    png_write_row(png, rowBuf.data());
-  }
-}
-
-inline bool encodePngBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                             const PngEncodeOptions &opt, std::string *err) {
-  // Held in a struct that is passed by reference (so it lives in memory, not
-  // a register) because libpng's error path longjmps back into this function.
-  const PngLayout layout{img.format == PixelFormat::RGBA16_UNORM,
-                         opt.dropOpaqueAlpha && isOpaque(img)};
-
-  PngDiag diag = {};
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, &diag,
-                                            pngErrorFn, pngWarningFn);
-  png_infop pinfo = png ? png_create_info_struct(png) : nullptr;
-  if (!png || !pinfo) {
-    if (png)
-      png_destroy_write_struct(&png, pinfo ? &pinfo : nullptr);
-    if (err)
-      *err = "libpng init failed";
-    return false;
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_write_struct(&png, &pinfo);
-    if (err)
-      *err = pngMessage(diag, "libpng encode error");
-    return false;
-  }
-
-  PngMemWriter writer{&out};
-  png_set_write_fn(png, &writer, pngMemWrite, pngMemFlush);
-  png_set_IHDR(png, pinfo, img.width, img.height, layout.wide ? 16 : 8,
-               layout.rgb ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGB_ALPHA,
-               PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
-               PNG_FILTER_TYPE_DEFAULT);
-  png_set_compression_level(png, std::clamp(opt.compression, 0, 9));
-  png_write_info(png, pinfo);
-
-  writePngRows(png, img, layout);
-  png_write_end(png, pinfo);
-  png_destroy_write_struct(&png, &pinfo);
-  return true;
-}
-
-inline bool encodeJpegBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                              const JpegEncodeOptions &opt, std::string *err) {
-  std::vector<unsigned char> rowBuf(static_cast<size_t>(img.width) * 3);
-  unsigned char *buf =
-      nullptr; // allocated by jpeg_mem_dest (malloc); freed below
-  unsigned long bufSize = 0;
-
-  jpeg_compress_struct cinfo;
-  detail::JpegErrorMgr jerr;
-  cinfo.err = jpeg_std_error(&jerr.pub);
-  jerr.pub.error_exit = detail::jpegErrorExit;
-  jerr.pub.output_message = [](j_common_ptr) {};
-  if (setjmp(jerr.escape)) {
-    jpeg_destroy_compress(&cinfo);
-    std::free(buf);
-    if (err)
-      *err = jerr.message;
-    return false;
-  }
-
-  jpeg_create_compress(&cinfo);
-  jpeg_mem_dest(&cinfo, &buf, &bufSize);
-  cinfo.image_width = img.width;
-  cinfo.image_height = img.height;
-  cinfo.input_components = 3;
-  cinfo.in_color_space = JCS_RGB;
-  jpeg_set_defaults(&cinfo);
-  jpeg_set_quality(&cinfo, opt.quality, TRUE);
-  // After the defaults: luma sampled 2x2 against 1x1 chroma is 4:2:0, luma 1x1
-  // is 4:4:4.
-  const int lumaSampling = wantFullChroma(opt) ? 1 : 2;
-  cinfo.comp_info[0].h_samp_factor = lumaSampling;
-  cinfo.comp_info[0].v_samp_factor = lumaSampling;
-  jpeg_start_compress(&cinfo, TRUE);
-
-  unsigned char *rowPtr = rowBuf.data();
-  for (uint32_t y = 0; y < img.height; ++y) {
-    packRowRgb(reinterpret_cast<const uint8_t *>(img.row(y)), img.width,
-               opt.alpha == JpegAlpha::FlattenOverWhite, /*bgr=*/false,
-               rowBuf.data());
-    jpeg_write_scanlines(&cinfo, &rowPtr, 1);
-  }
-  jpeg_finish_compress(&cinfo);
-  jpeg_destroy_compress(&cinfo);
-  out.assign(buf, buf + bufSize);
-  std::free(buf);
-  return true;
-}
-} // namespace codec_detail
-
-#endif
-
-float srgbToLinear(float v) {
-  const float a = std::fabs(v);
-  const float r =
-      a <= 0.04045f ? a / 12.92f : std::pow((a + 0.055f) / 1.055f, 2.4f);
-  return std::copysign(r, v);
-}
-
-float linearToSrgb(float v) {
-  const float a = std::fabs(v);
-  const float r =
-      a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f;
-  return std::copysign(r, v);
-}
-
-namespace detail {
-// 8-bit sRGB code -> linear float, built once.
-inline const float *srgbDecode8Table() {
-  static const auto table = [] {
-    std::array<float, 256> t{};
-    for (int i = 0; i < 256; ++i)
-      t[i] = srgbToLinear(static_cast<float>(i) / 255.0f);
-    return t;
-  }();
-  return table.data();
-}
-
-// 16-bit sRGB code -> linear float (256 KB), built once.
-inline const float *srgbDecode16Table() {
-  static const std::vector<float> table = [] {
-    std::vector<float> t(65536);
-    for (int i = 0; i < 65536; ++i)
-      t[i] = srgbToLinear(static_cast<float>(i) / 65535.0f);
-    return t;
-  }();
-  return table.data();
-}
-
-// half -> float for every possible 16-bit pattern (256 KB), built once;
-// faster than the branchy halfToFloat in the per-pixel loops.
-inline const float *halfDecodeTable() {
-  static const std::vector<float> table = [] {
-    std::vector<float> t(65536);
-    for (uint32_t i = 0; i < 65536; ++i)
-      t[i] = halfToFloat(static_cast<uint16_t>(i));
-    return t;
-  }();
-  return table.data();
-}
-
-// linear 0..1 -> sRGB 0..1 by table lookup with linear interpolation.
-// 16384 steps keep the error near 1e-6, far below half an LSB even of a
-// 16-bit output, and replace a pow() per channel per pixel.
-constexpr uint32_t kEncodeSteps = 16384;
-inline const float *srgbEncodeTable() {
-  static const std::vector<float> table = [] {
-    std::vector<float> t(kEncodeSteps + 1);
-    for (uint32_t i = 0; i <= kEncodeSteps; ++i)
-      t[i] = linearToSrgb(static_cast<float>(i) /
-                          static_cast<float>(kEncodeSteps));
-    return t;
-  }();
-  return table.data();
-}
-// `v` must already be in 0..1 (see clamp01).
-inline float encodeFast(const float *table, float v) {
-  const float t = v * static_cast<float>(kEncodeSteps);
-  const uint32_t i = static_cast<uint32_t>(t);
-  if (i >= kEncodeSteps)
-    return table[kEncodeSteps];
-  const float f = t - static_cast<float>(i);
-  return table[i] + (table[i + 1] - table[i]) * f;
-}
-
-// NaN -> 0, clamp to 0..1.
-inline float clamp01(float v) {
-  return (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
-}
-inline uint8_t quantize8(float v) {
-  return static_cast<uint8_t>(clamp01(v) * 255.0f + 0.5f);
-}
-inline uint16_t quantize16(float v) {
-  return static_cast<uint16_t>(clamp01(v) * 65535.0f + 0.5f);
-}
-
-// Pixels processed per step by the row loops: float scratch space stays
-// a fixed 16 KB whatever the image size.
-constexpr uint32_t kChunk = 1024;
-
-inline bool isUnorm(PixelFormat f) {
-  return f == PixelFormat::RGBA8_UNORM || f == PixelFormat::RGBA16_UNORM;
-}
-
-// Loads n pixels of row y starting at column x0 as linear-light float
-// RGBA. UNORM colour is sRGB-decoded; their alpha is just normalised.
-// The caller has validated the buffer and the range.
-inline void loadLinear(const ImageBuffer &b, uint32_t y, uint32_t x0,
-                       uint32_t n, float *out) {
-  const std::byte *p = b.pixels.data() + static_cast<size_t>(y) * b.rowStride +
-                       static_cast<size_t>(x0) * bytesPerPixel(b.format);
-  switch (b.format) {
-  case PixelFormat::RGBA8_UNORM: {
-    const float *lut = srgbDecode8Table();
-    const uint8_t *q = reinterpret_cast<const uint8_t *>(p);
-    for (uint32_t i = 0; i < n; ++i, q += 4, out += 4) {
-      out[0] = lut[q[0]];
-      out[1] = lut[q[1]];
-      out[2] = lut[q[2]];
-      out[3] = static_cast<float>(q[3]) / 255.0f;
-    }
-    break;
-  }
-  case PixelFormat::RGBA16_UNORM: {
-    const float *lut = srgbDecode16Table();
-    for (uint32_t i = 0; i < n; ++i, p += 8, out += 4) {
-      uint16_t v[4];
-      std::memcpy(v, p, sizeof v);
-      out[0] = lut[v[0]];
-      out[1] = lut[v[1]];
-      out[2] = lut[v[2]];
-      out[3] = static_cast<float>(v[3]) / 65535.0f;
-    }
-    break;
-  }
-  case PixelFormat::RGBA16_FLOAT: {
-    const float *lut = halfDecodeTable();
-    for (uint32_t i = 0; i < n; ++i, p += 8, out += 4) {
-      uint16_t v[4];
-      std::memcpy(v, p, sizeof v);
-      out[0] = lut[v[0]];
-      out[1] = lut[v[1]];
-      out[2] = lut[v[2]];
-      out[3] = lut[v[3]];
-    }
-    break;
-  }
-  case PixelFormat::RGBA32_FLOAT:
-    std::memcpy(out, p, static_cast<size_t>(n) * 16);
-    break;
-  }
-}
-
-// Inverse of loadLinear: stores n linear float RGBA pixels. UNORM
-// destinations sanitise (NaN -> 0), clamp, sRGB-encode and round.
-inline void storeLinear(ImageBuffer &b, uint32_t y, uint32_t x0, uint32_t n,
-                        const float *in) {
-  std::byte *p = b.pixels.data() + static_cast<size_t>(y) * b.rowStride +
-                 static_cast<size_t>(x0) * bytesPerPixel(b.format);
-  switch (b.format) {
-  case PixelFormat::RGBA8_UNORM: {
-    const float *tab = srgbEncodeTable();
-    uint8_t *q = reinterpret_cast<uint8_t *>(p);
-    for (uint32_t i = 0; i < n; ++i, q += 4, in += 4) {
-      q[0] = quantize8(encodeFast(tab, clamp01(in[0])));
-      q[1] = quantize8(encodeFast(tab, clamp01(in[1])));
-      q[2] = quantize8(encodeFast(tab, clamp01(in[2])));
-      q[3] = quantize8(in[3]);
-    }
-    break;
-  }
-  case PixelFormat::RGBA16_UNORM: {
-    const float *tab = srgbEncodeTable();
-    for (uint32_t i = 0; i < n; ++i, p += 8, in += 4) {
-      const uint16_t v[4] = {quantize16(encodeFast(tab, clamp01(in[0]))),
-                             quantize16(encodeFast(tab, clamp01(in[1]))),
-                             quantize16(encodeFast(tab, clamp01(in[2]))),
-                             quantize16(in[3])};
-      std::memcpy(p, v, sizeof v);
-    }
-    break;
-  }
-  case PixelFormat::RGBA16_FLOAT:
-    for (uint32_t i = 0; i < n; ++i, p += 8, in += 4) {
-      uint16_t v[4];
-      for (int c = 0; c < 4; ++c)
-        v[c] = floatToHalf(in[c]);
-      std::memcpy(p, v, sizeof v);
-    }
-    break;
-  case PixelFormat::RGBA32_FLOAT:
-    std::memcpy(p, in, static_cast<size_t>(n) * 16);
-    break;
-  }
-}
-
-// RGBA8 display copy of `region` (already bounds-checked by the caller).
-inline std::optional<ImageBuffer>
-displayRegion(const ImageBuffer &src, const ImageRect &r,
-              const DisplaySettings &settings) {
-  auto out = ImageBuffer::create(r.width, r.height, PixelFormat::RGBA8_UNORM);
-  if (!out || out->empty())
-    return out;
-  const size_t bpp = bytesPerPixel(src.format);
-
-  if (src.format == PixelFormat::RGBA8_UNORM) {
-    for (uint32_t y = 0; y < r.height; ++y)
-      std::memcpy(out->pixels.data() + static_cast<size_t>(y) * out->rowStride,
-                  src.pixels.data() +
-                      static_cast<size_t>(r.y + y) * src.rowStride +
-                      static_cast<size_t>(r.x) * bpp,
-                  static_cast<size_t>(r.width) * 4);
-    return out;
-  }
-  if (src.format == PixelFormat::RGBA16_UNORM) {
-    for (uint32_t y = 0; y < r.height; ++y) {
-      const std::byte *s = src.pixels.data() +
-                           static_cast<size_t>(r.y + y) * src.rowStride +
-                           static_cast<size_t>(r.x) * bpp;
-      uint8_t *d = reinterpret_cast<uint8_t *>(out->pixels.data()) +
-                   static_cast<size_t>(y) * out->rowStride;
-      for (size_t i = 0; i < static_cast<size_t>(r.width) * 4; ++i) {
-        uint16_t v;
-        std::memcpy(&v, s + i * 2, 2);
-        d[i] = static_cast<uint8_t>((v + 128u) / 257u);
-      }
-    }
-    return out;
-  }
-
-  // Float sources (linear light): exposure, clamp mode, sRGB, quantise.
-  float ev = settings.exposureEv;
-  if (!std::isfinite(ev))
-    ev = 0.0f;
-  const float gain = std::exp2(std::clamp(ev, -32.0f, 32.0f));
-  const bool keepHue = settings.clamp == ClampMode::PreserveHue;
-  const float *tab = srgbEncodeTable();
-  float buf[kChunk * 4];
-
-  for (uint32_t y = 0; y < r.height; ++y) {
-    uint8_t *d = reinterpret_cast<uint8_t *>(out->pixels.data()) +
-                 static_cast<size_t>(y) * out->rowStride;
-    for (uint32_t x0 = 0; x0 < r.width; x0 += kChunk) {
-      const uint32_t n = std::min(kChunk, r.width - x0);
-      loadLinear(src, r.y + y, r.x + x0, n, buf);
-      for (uint32_t i = 0; i < n; ++i) {
-        const float *px = buf + static_cast<size_t>(i) * 4;
-        float rgb[3];
-        for (int c = 0; c < 3; ++c) {
-          const float v = px[c] * gain;
-          rgb[c] = (v != v) ? 0.0f : v; // NaN -> 0
-        }
-        if (keepHue) {
-          const float m = std::max({rgb[0], rgb[1], rgb[2]});
-          if (std::isinf(m)) {
-            for (float &c : rgb) // only the infinite channels count
-              c = std::isinf(c) && c > 0.0f ? 1.0f : 0.0f;
-          } else if (m > 1.0f) {
-            const float inv = 1.0f / m;
-            for (float &c : rgb)
-              c *= inv;
-          }
-        }
-        uint8_t *o = d + static_cast<size_t>(x0 + i) * 4;
-        o[0] = quantize8(encodeFast(tab, clamp01(rgb[0])));
-        o[1] = quantize8(encodeFast(tab, clamp01(rgb[1])));
-        o[2] = quantize8(encodeFast(tab, clamp01(rgb[2])));
-        o[3] = quantize8(px[3]);
-      }
-    }
-  }
-  return out;
-}
-} // namespace detail
-
-bool convertImage(const ImageBuffer &src, ImageBuffer &dst) {
-  if (!src.valid() || !isStorageSupported(src.format) ||
-      !isStorageSupported(dst.format))
-    return false;
-  const PixelFormat to = dst.format;
-  if (&src == &dst)
-    return true; // dst.format == src.format here: nothing to do
-
-  auto out = ImageBuffer::create(src.width, src.height, to);
-  if (!out)
-    return false;
-  if (out->empty()) {
-    dst = std::move(*out);
-    return true;
-  }
-
-  const bool rescale =
-      src.format != to && detail::isUnorm(src.format) && detail::isUnorm(to);
-  const size_t rowBytes = *minimumRowBytes(src.width, to);
-  float buf[detail::kChunk * 4];
-  for (uint32_t y = 0; y < src.height; ++y) {
-    const std::byte *s =
-        src.pixels.data() + static_cast<size_t>(y) * src.rowStride;
-    std::byte *d = out->pixels.data() + static_cast<size_t>(y) * out->rowStride;
-    if (src.format == to) {
-      std::memcpy(d, s, rowBytes);
-    } else if (rescale) {
-      const size_t count = static_cast<size_t>(src.width) * 4;
-      if (to == PixelFormat::RGBA16_UNORM) // 8 -> 16: exact x257
-      {
-        for (size_t i = 0; i < count; ++i) {
-          const uint16_t v =
-              static_cast<uint16_t>(static_cast<uint8_t>(s[i]) * 257u);
-          std::memcpy(d + i * 2, &v, 2);
-        }
-      } else // 16 -> 8: round to nearest
-      {
-        for (size_t i = 0; i < count; ++i) {
-          uint16_t v;
-          std::memcpy(&v, s + i * 2, 2);
-          d[i] = static_cast<std::byte>((v + 128u) / 257u);
-        }
-      }
-    } else {
-      for (uint32_t x0 = 0; x0 < src.width; x0 += detail::kChunk) {
-        const uint32_t n = std::min(detail::kChunk, src.width - x0);
-        detail::loadLinear(src, y, x0, n, buf);
-        detail::storeLinear(*out, y, x0, n, buf);
-      }
-    }
-  }
-  dst = std::move(*out);
-  return true;
-}
-
-std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &src,
-                                            const DisplaySettings &settings,
-                                            const ImageRect &r) {
-  if (!src.valid())
-    return std::nullopt;
-  if (r.x > src.width || r.width > src.width - r.x || r.y > src.height ||
-      r.height > src.height - r.y)
-    return std::nullopt;
-  return detail::displayRegion(src, r, settings);
-}
-
-std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &src,
-                                            const DisplaySettings &settings) {
-  return makeDisplayImage(src, settings,
-                          ImageRect{0, 0, src.width, src.height});
-}
-
-std::optional<ImageBuffer> downscaleImage(const ImageBuffer &src,
-                                          uint32_t factor) {
-  if (!src.valid() || factor == 0)
-    return std::nullopt;
-  if (src.empty() || factor == 1) {
-    ImageBuffer out;
-    out.format = src.format;
-    if (!convertImage(src, out))
-      return std::nullopt;
-    return out;
-  }
-  const uint32_t nw =
-      static_cast<uint32_t>((uint64_t{src.width} + factor - 1) / factor);
-  const uint32_t nh =
-      static_cast<uint32_t>((uint64_t{src.height} + factor - 1) / factor);
-  auto out = ImageBuffer::create(nw, nh, src.format);
-  if (!out)
-    return std::nullopt;
-
-  std::vector<double> acc(static_cast<size_t>(nw) * 4);
-  std::vector<float> outRow(static_cast<size_t>(nw) * 4);
-  float buf[detail::kChunk * 4];
-  for (uint32_t oy = 0; oy < nh; ++oy) {
-    std::fill(acc.begin(), acc.end(), 0.0);
-    const uint32_t sy0 = oy * factor;
-    const uint32_t sy1 = static_cast<uint32_t>(
-        std::min<uint64_t>(src.height, uint64_t{sy0} + factor));
-    for (uint32_t sy = sy0; sy < sy1; ++sy)
-      for (uint32_t x0 = 0; x0 < src.width; x0 += detail::kChunk) {
-        const uint32_t n = std::min(detail::kChunk, src.width - x0);
-        detail::loadLinear(src, sy, x0, n, buf);
-        for (uint32_t i = 0; i < n; ++i) {
-          const float *px = buf + static_cast<size_t>(i) * 4;
-          double *a = acc.data() + static_cast<size_t>((x0 + i) / factor) * 4;
-          const double w = px[3]; // alpha weights colour
-          a[0] += px[0] * w;
-          a[1] += px[1] * w;
-          a[2] += px[2] * w;
-          a[3] += w;
-        }
-      }
-    for (uint32_t ox = 0; ox < nw; ++ox) {
-      const uint64_t cols =
-          std::min<uint64_t>(src.width, uint64_t{ox} * factor + factor) -
-          uint64_t{ox} * factor;
-      const double count = static_cast<double>(cols * (sy1 - sy0));
-      const double *a = acc.data() + static_cast<size_t>(ox) * 4;
-      float *o = outRow.data() + static_cast<size_t>(ox) * 4;
-      for (int c = 0; c < 3; ++c)
-        o[c] = a[3] > 0.0 ? static_cast<float>(a[c] / a[3]) : 0.0f;
-      o[3] = static_cast<float>(a[3] / count);
-    }
-    for (uint32_t x0 = 0; x0 < nw; x0 += detail::kChunk)
-      detail::storeLinear(*out, oy, x0, std::min(detail::kChunk, nw - x0),
-                          outRow.data() + static_cast<size_t>(x0) * 4);
-  }
-  return out;
-}
-
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src) {
-  return toCanvasImage(src, DisplaySettings{});
-}
-
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src,
-                                         const DisplaySettings &settings) {
-  constexpr uint32_t kMaxDim =
-      static_cast<uint32_t>(std::numeric_limits<int>::max());
-  if (src.width > kMaxDim || src.height > kMaxDim)
-    return std::nullopt;
-  auto disp = makeDisplayImage(src, settings);
-  if (!disp)
-    return std::nullopt;
-  ImageBuffer &rgba8 = *disp;
-  CanvasImage img;
-  img.width = static_cast<int>(rgba8.width);
-  img.height = static_cast<int>(rgba8.height);
-  img.pixels.resize(rgba8.pixels.size());
-  if (!rgba8.pixels.empty())
-    std::memcpy(img.pixels.data(), rgba8.pixels.data(), rgba8.pixels.size());
-  return img;
-}
-
-} // namespace liteui_image
 
 View View::toView(Text t) {
   View v;
@@ -4363,294 +93,8 @@ View View::toView(Canvas c) {
   return v;
 }
 
-// ---------------- Text measurement/layout backend ----------------
-// Platform-specific: DirectWrite on Windows, Pango/Cairo on Linux. Only
-// liteui_layout::measureNatural (for sizing) and LiteUI's renderers (for
-// painting) call into this.
-namespace liteui_text {
 
-#if defined(_WIN32)
-
-// Lazily-created, process-wide DirectWrite factory. DirectWrite objects
-// aren't tied to any particular HWND/render target, so one factory serves
-// every LiteUI window in the process.
-inline IDWriteFactory *factory() {
-  static IDWriteFactory *f = [] {
-    IDWriteFactory *p = nullptr;
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
-                                   __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown **>(&p))))
-      throw std::runtime_error("DWriteCreateFactory failed");
-    return p;
-  }();
-  return f;
-}
-
-inline DWRITE_FONT_WEIGHT toDWriteWeight(FontWeight w) {
-  return static_cast<DWRITE_FONT_WEIGHT>(static_cast<int>(w));
-}
-inline DWRITE_FONT_STYLE toDWriteStyle(FontStyle s) {
-  return s == FontStyle::Italic ? DWRITE_FONT_STYLE_ITALIC
-                                : DWRITE_FONT_STYLE_NORMAL;
-}
-
-// Builds a ready-to-measure-or-draw layout. `availWidth`/`availHeight`
-// bound wrapping/trimming — pass a huge value for "unbounded" (used when
-// measuring a Fit-width node's intrinsic single-line size). Caller owns
-// the returned pointer.
-inline IDWriteTextLayout *makeLayout(const std::string &text,
-                                     const TextStyle &style, float fontSize,
-                                     FontWeight fontWeight,
-                                     FontStyle fontStyleVal, float availWidth,
-                                     float availHeight) {
-  std::wstring wfam =
-      style.fontFamily.empty() ? L"Segoe UI" : toWide(style.fontFamily);
-  IDWriteTextFormat *format = nullptr;
-  factory()->CreateTextFormat(wfam.c_str(), nullptr, toDWriteWeight(fontWeight),
-                              toDWriteStyle(fontStyleVal),
-                              DWRITE_FONT_STRETCH_NORMAL, fontSize, L"",
-                              &format);
-  if (!format)
-    throw std::runtime_error("CreateTextFormat failed");
-  format->SetWordWrapping(style.wrap == TextWrap::Wrap
-                              ? DWRITE_WORD_WRAPPING_WRAP
-                              : DWRITE_WORD_WRAPPING_NO_WRAP);
-  switch (style.align) {
-  case TextAlign::Center:
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    break;
-  case TextAlign::End:
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-    break;
-  case TextAlign::Justify:
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_JUSTIFIED);
-    break;
-  default:
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    break;
-  }
-
-  std::wstring wtext = toWide(text);
-  IDWriteTextLayout *layout = nullptr;
-  factory()->CreateTextLayout(wtext.c_str(), static_cast<UINT32>(wtext.size()),
-                              format, availWidth, availHeight, &layout);
-  format->Release(); // layout holds what it needs internally
-  if (!layout)
-    throw std::runtime_error("CreateTextLayout failed");
-
-  DWRITE_TEXT_RANGE full{0, static_cast<UINT32>(wtext.size())};
-  if (style.letterSpacing != 0) {
-    // Character spacing is IDWriteTextLayout1 (Windows 8.1+); skip
-    // silently if the interface isn't available rather than failing the
-    // whole layout over a cosmetic feature.
-    IDWriteTextLayout1 *layout1 = nullptr;
-    if (SUCCEEDED(layout->QueryInterface(&layout1)) && layout1) {
-      layout1->SetCharacterSpacing(0, style.letterSpacing, 0, full);
-      layout1->Release();
-    }
-  }
-  if (style.underline)
-    layout->SetUnderline(TRUE, full);
-  if (style.strikethrough)
-    layout->SetStrikethrough(TRUE, full);
-  if (style.overflow == TextOverflow::Ellipsis) {
-    IDWriteInlineObject *ellipsis = nullptr;
-    factory()->CreateEllipsisTrimmingSign(layout, &ellipsis);
-    if (ellipsis) {
-      DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-      layout->SetTrimming(&trimming, ellipsis);
-      ellipsis->Release();
-    }
-  }
-  if (style.maxLines > 0)
-    layout->SetMaxHeight(availHeight);
-  return layout;
-}
-
-// Used only by measureNatural — builds a throwaway layout purely to read
-// metrics back. The renderer's own cached layout (built per-paint, see
-// LiteUI::ensureTextLayout) is what's actually drawn.
-Measurement measure(const std::string &text, const TextStyle &style,
-                    float fontSize, FontWeight fontWeight,
-                    FontStyle fontStyleVal, float availWidth) {
-  float w =
-      availWidth >= 0 ? availWidth : std::numeric_limits<float>::max() / 4;
-  float h = std::numeric_limits<float>::max() / 4;
-  IDWriteTextLayout *layout =
-      makeLayout(text, style, fontSize, fontWeight, fontStyleVal, w, h);
-  DWRITE_TEXT_METRICS m;
-  layout->GetMetrics(&m);
-  float outH = m.height;
-  if (style.lineHeight > 0) {
-    UINT32 lineCount = 0;
-    layout->GetLineMetrics(nullptr, 0, &lineCount);
-    outH = lineCount * style.lineHeight;
-  }
-  if (style.maxLines > 0 && style.lineHeight > 0)
-    outH = std::min(outH, style.maxLines * style.lineHeight);
-  Measurement result{m.widthIncludingTrailingWhitespace, outH};
-  layout->Release();
-  return result;
-}
-
-// Finds the character boundary whose x-position is closest to clickX
-// (clickX measured from the text's own left edge). O(n) — fine for
-// typical single-line field text.
-size_t caretIndexForX(const std::string &text, const TextStyle &style,
-                      float fontSize, FontWeight fontWeight,
-                      FontStyle fontStyleVal, float clickX) {
-  float best = 1e9f;
-  size_t bestIdx = 0;
-  for (size_t i = 0; i <= text.size(); ++i) {
-    Measurement m = measure(text.substr(0, i), style, fontSize, fontWeight,
-                            fontStyleVal, -1);
-    float d = std::abs(m.width - clickX);
-    if (d < best) {
-      best = d;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
-
-#else // Linux — Pango/Cairo
-
-inline PangoFontDescription *makeFontDescription(const TextStyle &style,
-                                                 float fontSize,
-                                                 FontWeight fontWeight,
-                                                 FontStyle fontStyleVal) {
-  PangoFontDescription *desc = pango_font_description_new();
-  pango_font_description_set_family(
-      desc, style.fontFamily.empty() ? "Sans" : style.fontFamily.c_str());
-  pango_font_description_set_weight(
-      desc, static_cast<PangoWeight>(static_cast<int>(fontWeight)));
-  pango_font_description_set_style(desc, fontStyleVal == FontStyle::Italic
-                                             ? PANGO_STYLE_ITALIC
-                                             : PANGO_STYLE_NORMAL);
-  // Absolute pixel size sidesteps a DPI round-trip — everything else in
-  // this file (layout, GL) already works in plain screen pixels.
-  pango_font_description_set_absolute_size(desc, fontSize * PANGO_SCALE);
-  return desc;
-}
-
-// One shared throwaway cairo context used only to create PangoLayouts for
-// measurement — Pango requires *a* context to build a layout on, even one
-// that's never painted to.
-inline cairo_t *measureCr() {
-  static cairo_surface_t *surf =
-      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-  static cairo_t *cr = cairo_create(surf);
-  return cr;
-}
-
-inline PangoLayout *makeLayout(const std::string &text, const TextStyle &style,
-                               float fontSize, FontWeight fontWeight,
-                               FontStyle fontStyleVal, float availWidth,
-                               cairo_t *cr) {
-  PangoLayout *layout = pango_cairo_create_layout(cr);
-  pango_layout_set_text(layout, text.c_str(), -1);
-  PangoFontDescription *desc =
-      makeFontDescription(style, fontSize, fontWeight, fontStyleVal);
-  pango_layout_set_font_description(layout, desc);
-  pango_font_description_free(desc);
-  pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-  pango_layout_set_width(layout,
-                         (style.wrap == TextWrap::Wrap && availWidth >= 0)
-                             ? static_cast<int>(availWidth * PANGO_SCALE)
-                             : -1);
-  if (style.maxLines > 0) {
-    pango_layout_set_height(
-        layout, -style.maxLines); // Pango idiom: negative = max line count
-    pango_layout_set_ellipsize(layout, style.overflow == TextOverflow::Ellipsis
-                                           ? PANGO_ELLIPSIZE_END
-                                           : PANGO_ELLIPSIZE_NONE);
-  } else if (style.overflow == TextOverflow::Ellipsis) {
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-  }
-  switch (style.align) {
-  case TextAlign::Center:
-    pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
-    break;
-  case TextAlign::End:
-    pango_layout_set_alignment(layout, PANGO_ALIGN_RIGHT);
-    break;
-  case TextAlign::Justify:
-    pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
-    pango_layout_set_justify(layout, TRUE);
-    break;
-  default:
-    pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
-    break;
-  }
-  // Underline/strikethrough/letter-spacing are all plain PangoAttrList
-  // entries — collected into one list and applied once.
-  if (style.letterSpacing != 0 || style.underline || style.strikethrough) {
-    PangoAttrList *attrs = pango_attr_list_new();
-    if (style.letterSpacing != 0)
-      pango_attr_list_insert(
-          attrs, pango_attr_letter_spacing_new(
-                     static_cast<int>(style.letterSpacing * PANGO_SCALE)));
-    if (style.underline)
-      pango_attr_list_insert(attrs,
-                             pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
-    if (style.strikethrough)
-      pango_attr_list_insert(attrs, pango_attr_strikethrough_new(TRUE));
-    pango_layout_set_attributes(layout, attrs);
-    pango_attr_list_unref(attrs);
-  }
-  if (style.lineHeight > 0) {
-    PangoContext *ctx = pango_layout_get_context(layout);
-    PangoFontMetrics *metrics = pango_context_get_metrics(
-        ctx, pango_layout_get_font_description(layout), nullptr);
-    double natural =
-        pango_font_metrics_get_height(metrics) / (double)PANGO_SCALE;
-    pango_font_metrics_unref(metrics);
-    if (natural > 0)
-      pango_layout_set_line_spacing(
-          layout, static_cast<float>(style.lineHeight / natural));
-  }
-  return layout;
-}
-
-Measurement measure(const std::string &text, const TextStyle &style,
-                    float fontSize, FontWeight fontWeight,
-                    FontStyle fontStyleVal, float availWidth) {
-  PangoLayout *layout = makeLayout(text, style, fontSize, fontWeight,
-                                   fontStyleVal, availWidth, measureCr());
-  int w, h;
-  pango_layout_get_pixel_size(layout, &w, &h);
-  Measurement result{static_cast<float>(w), static_cast<float>(h)};
-  g_object_unref(layout);
-  return result;
-}
-
-// Finds the character boundary whose x-position is closest to clickX
-// (clickX measured from the text's own left edge). O(n) — fine for
-// typical single-line field text. Mirrors the Windows/DirectWrite
-// implementation above; only depends on measure(), so the logic is
-// identical on both platforms.
-size_t caretIndexForX(const std::string &text, const TextStyle &style,
-                      float fontSize, FontWeight fontWeight,
-                      FontStyle fontStyleVal, float clickX) {
-  float best = 1e9f;
-  size_t bestIdx = 0;
-  for (size_t i = 0; i <= text.size(); ++i) {
-    Measurement m = measure(text.substr(0, i), style, fontSize, fontWeight,
-                            fontStyleVal, -1);
-    float d = std::abs(m.width - clickX);
-    if (d < best) {
-      best = d;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
-
-#endif
-} // namespace liteui_text
-
-// ---------------- Canvas 2D context: Direct2D (Windows) / OpenGL ES 3.0
-// (Linux) ----
+// ---------------- Canvas 2D context: Direct2D (Windows) / OpenGL ES 3.0 (Linux) ----
 //
 // Two complete, independent definitions of CanvasContext follow (one per
 // platform), each exposing the identical public method surface described
@@ -4661,8 +105,8 @@ size_t caretIndexForX(const std::string &text, const TextStyle &style,
 // The window's GPU copies of the app's Textures (see CanvasTexture): one
 // ID2D1Bitmap1 each, on the window's device context, kept current by
 // CopyFromMemory of just the changed rectangles. Dropped (not rebuilt) when
-// the device goes away; the next draw recreates each from the CanvasTexture's
-// CPU copy. UI thread only.
+// the device goes away; the next draw recreates each from the CanvasTexture's CPU
+// copy. UI thread only.
 class D2DTextureCache {
 public:
   struct Bmp {
@@ -4677,10 +121,9 @@ public:
     });
     auto *e = table_.sync(
         t,
-        [dc](const CanvasTexture &tx, const CanvasTexture::Patch &full,
-             Bmp &out) {
-          // RGBA premultiplied is what the CanvasTexture stores, so try it
-          // first (no per-pixel work); fall back to BGRA with a swizzle.
+        [dc](const CanvasTexture &tx, const CanvasTexture::Patch &full, Bmp &out) {
+          // RGBA premultiplied is what the CanvasTexture stores, so try it first
+          // (no per-pixel work); fall back to BGRA with a swizzle.
           for (int attempt = 0; attempt < 2; ++attempt) {
             const bool bgra = attempt == 1;
             std::vector<uint8_t> sw;
@@ -4717,9 +160,10 @@ public:
             sw = swizzled(p.px);
             data = sw.data();
           }
-          const D2D1_RECT_U r = D2D1::RectU(
-              static_cast<UINT32>(p.x), static_cast<UINT32>(p.y),
-              static_cast<UINT32>(p.x + p.w), static_cast<UINT32>(p.y + p.h));
+          const D2D1_RECT_U r =
+              D2D1::RectU(static_cast<UINT32>(p.x), static_cast<UINT32>(p.y),
+                          static_cast<UINT32>(p.x + p.w),
+                          static_cast<UINT32>(p.y + p.h));
           b.bmp->CopyFromMemory(&r, data, static_cast<UINT32>(p.w) * 4);
         });
     return e ? e->handle.bmp : nullptr;
@@ -5218,8 +662,7 @@ public:
   }
 
   // ---- app-owned textures ----
-  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx,
-                   float dy) {
+  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx, float dy) {
     if (t)
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy,
@@ -5377,9 +820,9 @@ public:
     // dx/dy and the image size are raw DEVICE pixels; the context works in
     // DIPs, so divide by the pixel ratio for a 1:1 texel-to-pixel blit.
     const float k = 1.0f / devicePixelRatio();
-    D2D1_RECT_F dst =
-        D2D1::RectF(dx * k, dy * k, (dx + static_cast<float>(img.width)) * k,
-                    (dy + static_cast<float>(img.height)) * k);
+    D2D1_RECT_F dst = D2D1::RectF(dx * k, dy * k,
+                                  (dx + static_cast<float>(img.width)) * k,
+                                  (dy + static_cast<float>(img.height)) * k);
     rt_->DrawBitmap(bmp, dst, 1.0f,
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     bmp->Release();
@@ -5842,9 +1285,9 @@ private:
 
 // ---------------- Canvas 2D context: OpenGL ES 3.0 (Linux) ----------------
 //
-// Compiled on Linux, where it is the only Canvas backend. Every Canvas node
-// renders into its own GPU texture through an FBO; nothing is rasterized on the
-// CPU and no pixels are uploaded. Work in progress — see the status list in
+// Compiled on Linux, where it is the only Canvas backend. Every Canvas node renders into its
+// own GPU texture through an FBO; nothing is rasterized on the CPU and no
+// pixels are uploaded. Work in progress — see the status list in
 // liteui_canvas_gl::Renderer's comment. Operations that are not implemented
 // yet print a one-time warning to stderr and draw nothing; they never
 // silently pretend to work.
@@ -5888,11 +1331,10 @@ inline void buildRamp(const CanvasGradient &g, uint8_t *out) {
   std::vector<CanvasGradientStop> s = g.stops;
   for (auto &st : s)
     st.offset = std::clamp(st.offset, 0.0f, 1.0f);
-  std::stable_sort(
-      s.begin(), s.end(),
-      [](const CanvasGradientStop &a, const CanvasGradientStop &b) {
-        return a.offset < b.offset;
-      });
+  std::stable_sort(s.begin(), s.end(),
+                   [](const CanvasGradientStop &a, const CanvasGradientStop &b) {
+                     return a.offset < b.offset;
+                   });
   for (int i = 0; i < kRampSize; ++i) {
     float t = static_cast<float>(i) / (kRampSize - 1);
     float c[4] = {0, 0, 0, 0};
@@ -6100,8 +1542,7 @@ struct ShelfPacker {
 inline bool rasterizeText(const std::string &text, const TextStyle &ts,
                           float scale, const Color *bake, RasterText &out) {
   constexpr int kPad = 2, kMaxDim = 1024;
-  cairo_surface_t *probeSurf =
-      cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+  cairo_surface_t *probeSurf = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
   cairo_t *probe = cairo_create(probeSurf);
   cairo_scale(probe, scale, scale);
   PangoLayout *layout = liteui_text::makeLayout(
@@ -6472,8 +1913,7 @@ public:
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, colorAtlasSize_,
-                     colorAtlasSize_);
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, colorAtlasSize_, colorAtlasSize_);
       glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex3));
       glActiveTexture(GL_TEXTURE1);
       glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
@@ -6487,7 +1927,7 @@ public:
     // creating/configuring them touches no binding, so nothing to save here.
     glGenSamplers(3, samplers_);
     for (int i = 0; i < 3; ++i) {
-      const GLint minF = i == 0   ? GL_LINEAR
+      const GLint minF = i == 0 ? GL_LINEAR
                          : i == 1 ? GL_NEAREST
                                   : GL_LINEAR_MIPMAP_LINEAR;
       const GLint magF = i == 1 ? GL_NEAREST : GL_LINEAR;
@@ -6566,8 +2006,7 @@ public:
     packer_.reset();
     cpacker_.reset();
     // The context is gone with every texture in it: forget them without
-    // touching GL; the next draw rebuilds each from the CanvasTexture's CPU
-    // copy.
+    // touching GL; the next draw rebuilds each from the CanvasTexture's CPU copy.
     textures_.clear([](GlTex &) {});
   }
 
@@ -6635,8 +2074,8 @@ public:
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                            tex, 0);
     c.canvasFbo = fbo;
-    bool ok =
-        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+              GL_FRAMEBUFFER_COMPLETE;
 
     bool msaa = false;
     if (ok && samples >= 2) {
@@ -6655,7 +2094,8 @@ public:
                                 GL_RENDERBUFFER, mcolor);
       glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
                                 GL_RENDERBUFFER, mds);
-      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+          GL_FRAMEBUFFER_COMPLETE) {
         c.canvasMsaaFbo = mfbo;
         c.canvasMsaaColorRb = mcolor;
         c.canvasDsRb = mds;
@@ -6819,9 +2259,10 @@ public:
     glUseProgram(static_cast<GLuint>(saved_.program));
     glBindVertexArray(static_cast<GLuint>(saved_.vao));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved_.arrayBuf));
-    glBlendFuncSeparate(
-        static_cast<GLenum>(saved_.srcRgb), static_cast<GLenum>(saved_.dstRgb),
-        static_cast<GLenum>(saved_.srcA), static_cast<GLenum>(saved_.dstA));
+    glBlendFuncSeparate(static_cast<GLenum>(saved_.srcRgb),
+                        static_cast<GLenum>(saved_.dstRgb),
+                        static_cast<GLenum>(saved_.srcA),
+                        static_cast<GLenum>(saved_.dstA));
     glClearColor(saved_.clear[0], saved_.clear[1], saved_.clear[2],
                  saved_.clear[3]);
     if (saved_.blend)
@@ -7024,8 +2465,7 @@ public:
     bool changed = false;
     auto *e = textures_.sync(
         t,
-        [this](const CanvasTexture &tx, const CanvasTexture::Patch &full,
-               GlTex &out) {
+        [this](const CanvasTexture &tx, const CanvasTexture::Patch &full, GlTex &out) {
           flush(); // binding a texture below must not affect queued draws
           GLuint g = 0;
           glGenTextures(1, &g);
@@ -7187,8 +2627,8 @@ public:
       }
       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
       glActiveTexture(GL_TEXTURE0);
-      const float inv =
-          1.0f / static_cast<float>(rt.color ? colorAtlasSize_ : atlasSize_);
+      const float inv = 1.0f / static_cast<float>(rt.color ? colorAtlasSize_
+                                                           : atlasSize_);
       e.u0 = x * inv;
       e.v0 = y * inv;
       e.u1 = (x + rt.w) * inv;
@@ -7374,9 +2814,8 @@ private:
   PaintKind paintKind_ = PaintKind::None;
   GLuint tex_ = 0;
   liteui_canvas_sampling::ImageFilter filter_ =
-      liteui_canvas_sampling::ImageFilter::Linear; // of the current Texture
-                                                   // paint
-  GLuint samplers_[3] = {0, 0, 0};                 // indexed by ImageFilter
+      liteui_canvas_sampling::ImageFilter::Linear; // of the current Texture paint
+  GLuint samplers_[3] = {0, 0, 0}; // indexed by ImageFilter
   CanvasGradient grad_;
   float inv_[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   std::vector<uint8_t> rampBuf_, upBuf_;
@@ -7429,9 +2868,10 @@ public:
   // plain pixel context it always was. getImageData/putImageData address raw
   // device pixels, as in HTML canvas.
   GlCanvasContext(Gl &gl, float width, float height,
-                  const View::Computed *imageCacheOwner = nullptr,
-                  float dpr = 1.0f)
-      : gl_(gl), width_(dpr == 1.0f ? width : std::ceil(width * dpr - 0.001f)),
+                    const View::Computed *imageCacheOwner = nullptr,
+                    float dpr = 1.0f)
+      : gl_(gl),
+        width_(dpr == 1.0f ? width : std::ceil(width * dpr - 0.001f)),
         height_(dpr == 1.0f ? height : std::ceil(height * dpr - 0.001f)),
         imageCacheOwner_(imageCacheOwner) {
     logicalW_ = width;
@@ -7688,8 +3128,7 @@ public:
   // transform). Clips nest up to 15 deep; restore() undoes them.
   void clip(FillRule rule = FillRule::NonZero) {
     if (clipLevel_ >= 15) {
-      warnOnce(
-          "clip(): more than 15 nested clips; the extra clips are ignored");
+      warnOnce("clip(): more than 15 nested clips; the extra clips are ignored");
       return;
     }
     std::vector<liteui_canvas_gl::Vertex> fan;
@@ -7768,14 +3207,13 @@ public:
               static_cast<float>(img.height), dx, dy, dw, dh);
   }
   // Draws the (sx,sy,sw,sh) part of `img` into (dx,dy,dw,dh), filtered as
-  // setImageSampling() says (bilinear by default), through the CTM, clip,
-  // globalAlpha and composite operation. Like the HTML spec and the Windows
-  // backend (and unlike the Cairo one), the source rectangle really crops: it
-  // is first clipped to the image and the destination shrinks in proportion.
-  // The image lives in a GPU texture cached on the canvas node (same identity
-  // heuristic as the other backends: same pixel buffer address, size and
-  // dimensions — mutating pixels in place without changing the buffer is not
-  // noticed).
+  // setImageSampling() says (bilinear by default), through the CTM, clip, globalAlpha and composite operation.
+  // Like the HTML spec and the Windows backend (and unlike the Cairo one),
+  // the source rectangle really crops: it is first clipped to the image and
+  // the destination shrinks in proportion. The image lives in a GPU texture
+  // cached on the canvas node (same identity heuristic as the other
+  // backends: same pixel buffer address, size and dimensions — mutating
+  // pixels in place without changing the buffer is not noticed).
   void drawImage(const CanvasImage &img, float sx, float sy, float sw, float sh,
                  float dx, float dy, float dw, float dh) {
     if (img.width <= 0 || img.height <= 0 || sw <= 0 || sh <= 0 || dw == 0 ||
@@ -7802,12 +3240,11 @@ public:
     gl_.setPaintTexture(tex, filter);
     emitTexQuad(ctm_, dx + (cx0 - sx) * rx, dy + (cy0 - sy) * ry,
                 (cx1 - cx0) * rx, (cy1 - cy0) * ry, cx0 / iw, cy0 / ih,
-                cx1 / iw, cy1 / ih,
-                {globalAlpha_, globalAlpha_, globalAlpha_, globalAlpha_});
+                cx1 / iw, cy1 / ih, {globalAlpha_, globalAlpha_, globalAlpha_,
+                                     globalAlpha_});
   }
 
-  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx,
-                   float dy) {
+  void drawTexture(const std::shared_ptr<CanvasTexture> &t, float dx, float dy) {
     if (t)
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy,
@@ -7820,11 +3257,10 @@ public:
       drawTexture(t, 0, 0, static_cast<float>(t->width()),
                   static_cast<float>(t->height()), dx, dy, dw, dh);
   }
-  // Draws the (sx,sy,sw,sh) part of an app-owned CanvasTexture into
-  // (dx,dy,dw,dh): the same geometry, cropping, filtering, clip, alpha and
-  // compositing as drawImage(), but the GPU texture is the CanvasTexture's own,
-  // updated in place by rectangle (see Renderer::textureFor) instead of cached
-  // by pixel address.
+  // Draws the (sx,sy,sw,sh) part of an app-owned CanvasTexture into (dx,dy,dw,dh):
+  // the same geometry, cropping, filtering, clip, alpha and compositing as
+  // drawImage(), but the GPU texture is the CanvasTexture's own, updated in place by
+  // rectangle (see Renderer::textureFor) instead of cached by pixel address.
   void drawTexture(const std::shared_ptr<CanvasTexture> &t, float sx, float sy,
                    float sw, float sh, float dx, float dy, float dw, float dh) {
     if (!t || !t->valid() || sw <= 0 || sh <= 0 || dw == 0 || dh == 0)
@@ -7851,8 +3287,8 @@ public:
     gl_.setPaintTexture(tex, filter);
     emitTexQuad(ctm_, dx + (cx0 - sx) * rx, dy + (cy0 - sy) * ry,
                 (cx1 - cx0) * rx, (cy1 - cy0) * ry, cx0 / iw, cy0 / ih,
-                cx1 / iw, cy1 / ih,
-                {globalAlpha_, globalAlpha_, globalAlpha_, globalAlpha_});
+                cx1 / iw, cy1 / ih, {globalAlpha_, globalAlpha_, globalAlpha_,
+                                     globalAlpha_});
   }
 
   // Reads the canvas's finished pixels back from the GPU (the only place
@@ -7881,9 +3317,10 @@ public:
     for (int row = 0; row < rh; ++row) {
       for (int col = 0; col < rw; ++col) {
         const uint8_t *p = &px[(static_cast<size_t>(row) * rw + col) * 4];
-        uint8_t *d =
-            out.pixels.data() +
-            ((static_cast<size_t>(y0 + row - iy)) * iw + (x0 + col - ix)) * 4;
+        uint8_t *d = out.pixels.data() +
+                     ((static_cast<size_t>(y0 + row - iy)) * iw +
+                      (x0 + col - ix)) *
+                         4;
         int a = p[3];
         d[0] = a ? static_cast<uint8_t>(std::min(255, p[0] * 255 / a)) : 0;
         d[1] = a ? static_cast<uint8_t>(std::min(255, p[1] * 255 / a)) : 0;
@@ -7903,15 +3340,13 @@ public:
       return;
     GLuint tex = gl_.uploadImage(img);
     if (!tex) {
-      warnOnce("putImageData(): the image is larger than the GPU supports; "
-               "nothing drawn");
+      warnOnce("putImageData(): the image is larger than the GPU supports; nothing drawn");
       return;
     }
     gl_.deferDelete(tex);
     gl_.setMode(Mode::Off, 0); // ignore the clip
     gl_.setBlend(CompositeOp::Copy);
-    gl_.setPaintTexture(
-        tex, liteui_canvas_sampling::ImageFilter::Nearest); // 1:1 blit
+    gl_.setPaintTexture(tex, liteui_canvas_sampling::ImageFilter::Nearest); // 1:1 blit
     emitTexQuad(Mat{}, std::round(dx), std::round(dy),
                 static_cast<float>(img.width), static_cast<float>(img.height),
                 0, 0, 1, 1, {1, 1, 1, 1});
@@ -7924,8 +3359,9 @@ private:
     float a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
     // this * o: o is applied first, then this.
     Mat mul(const Mat &o) const {
-      return {a * o.a + c * o.b, b * o.a + d * o.b,     a * o.c + c * o.d,
-              b * o.c + d * o.d, a * o.e + c * o.f + e, b * o.e + d * o.f + f};
+      return {a * o.a + c * o.b,       b * o.a + d * o.b,
+              a * o.c + c * o.d,       b * o.c + d * o.d,
+              a * o.e + c * o.f + e,   b * o.e + d * o.f + f};
     }
     void apply(float x, float y, float &ox, float &oy) const {
       ox = a * x + c * y + e;
@@ -8019,15 +3455,13 @@ private:
   // cache on, the texture is retired after this pass.
   GLuint imageTexture(const CanvasImage &img) {
     const View::Computed *o = imageCacheOwner_;
-    if (o && o->cachedImageTexture &&
-        o->cachedImagePixels == img.pixels.data() &&
+    if (o && o->cachedImageTexture && o->cachedImagePixels == img.pixels.data() &&
         o->cachedImagePixelsSize == img.pixels.size() &&
         o->cachedImageW == img.width && o->cachedImageH == img.height)
       return o->cachedImageTexture;
     GLuint t = gl_.uploadImage(img);
     if (!t) {
-      warnOnce("drawImage(): the image is larger than the GPU supports; "
-               "nothing drawn");
+      warnOnce("drawImage(): the image is larger than the GPU supports; nothing drawn");
       return 0;
     }
     if (o) {
@@ -8073,11 +3507,10 @@ private:
     m.apply(x, y + h, px[3], py[3]);
     const float us[4] = {u0, u1, u1, u0}, vs[4] = {v0, v0, v1, v1};
     auto V = [&](int i) {
-      return liteui_canvas_gl::Vertex{px[i], py[i], c.r,   c.g,
-                                      c.b,   c.a,   us[i], vs[i]};
+      return liteui_canvas_gl::Vertex{px[i], py[i], c.r, c.g, c.b, c.a,
+                                      us[i],  vs[i]};
     };
-    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2),
-                                             V(0), V(2), V(3)};
+    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2), V(0), V(2), V(3)};
     gl_.draw(tri, 6);
   }
 
@@ -8092,8 +3525,7 @@ private:
     auto V = [&](int i) {
       return liteui_canvas_gl::Vertex{px[i], py[i], c.r, c.g, c.b, c.a};
     };
-    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2),
-                                             V(0), V(2), V(3)};
+    const liteui_canvas_gl::Vertex tri[6] = {V(0), V(1), V(2), V(0), V(2), V(3)};
     gl_.draw(tri, 6);
   }
 
@@ -8130,7 +3562,9 @@ private:
   };
 
   // Colour drawing that respects the current clip.
-  void prepareNormal() { gl_.setMode(Mode::ClipTest, clipLevel_); }
+  void prepareNormal() {
+    gl_.setMode(Mode::ClipTest, clipLevel_);
+  }
   bool hasShadow() const {
     return shadowColor_.a > 0 && (shadowOffsetX_ != 0 || shadowOffsetY_ != 0);
   }
@@ -8141,10 +3575,12 @@ private:
 
   void emitDeviceQuad(const Bounds &b, Rgba c) {
     using V = liteui_canvas_gl::Vertex;
-    const V q[6] = {
-        {b.x0, b.y0, c.r, c.g, c.b, c.a}, {b.x1, b.y0, c.r, c.g, c.b, c.a},
-        {b.x1, b.y1, c.r, c.g, c.b, c.a}, {b.x0, b.y0, c.r, c.g, c.b, c.a},
-        {b.x1, b.y1, c.r, c.g, c.b, c.a}, {b.x0, b.y1, c.r, c.g, c.b, c.a}};
+    const V q[6] = {{b.x0, b.y0, c.r, c.g, c.b, c.a},
+                    {b.x1, b.y0, c.r, c.g, c.b, c.a},
+                    {b.x1, b.y1, c.r, c.g, c.b, c.a},
+                    {b.x0, b.y0, c.r, c.g, c.b, c.a},
+                    {b.x1, b.y1, c.r, c.g, c.b, c.a},
+                    {b.x0, b.y1, c.r, c.g, c.b, c.a}};
     gl_.draw(q, 6);
   }
 
@@ -8425,8 +3861,8 @@ private:
   // `pat` (even entry count, positive total), starting dashOffset_ into the
   // pattern. A zero-length "on" entry yields a single-point piece, which
   // strokePolyline turns into a dot for round/square caps.
-  void dashContour(const Contour &c, const std::vector<float> &pat, float total,
-                   std::vector<Contour> &out) const {
+  void dashContour(const Contour &c, const std::vector<float> &pat,
+                   float total, std::vector<Contour> &out) const {
     std::vector<Pt> P = c.pts;
     if (c.closed && !P.empty())
       P.push_back(P.front());
@@ -8589,13 +4025,14 @@ private:
   std::string textKey(const std::string &text, const TextStyle &ts,
                       float scale) const {
     char head[160];
-    std::snprintf(
-        head, sizeof(head), "|%g|%d|%d|%d%d|%g|%g|%g|",
-        static_cast<double>(resolveStatic(ts.fontSize)),
-        static_cast<int>(resolveStatic(ts.fontWeight)),
-        static_cast<int>(resolveStatic(ts.fontStyle)), ts.underline ? 1 : 0,
-        ts.strikethrough ? 1 : 0, static_cast<double>(ts.letterSpacing),
-        static_cast<double>(ts.lineHeight), static_cast<double>(scale));
+    std::snprintf(head, sizeof(head), "|%g|%d|%d|%d%d|%g|%g|%g|",
+                  static_cast<double>(resolveStatic(ts.fontSize)),
+                  static_cast<int>(resolveStatic(ts.fontWeight)),
+                  static_cast<int>(resolveStatic(ts.fontStyle)),
+                  ts.underline ? 1 : 0, ts.strikethrough ? 1 : 0,
+                  static_cast<double>(ts.letterSpacing),
+                  static_cast<double>(ts.lineHeight),
+                  static_cast<double>(scale));
     return ts.fontFamily + head + text;
   }
 
@@ -8624,11 +4061,10 @@ private:
     liteui_canvas_gl::TextEntry e;
     if (!gl_.findText(key, e)) {
       liteui_canvas_gl::RasterText rt;
-      if (!Gl::rasterizeText(text, ts, s, bake ? &fillPaint_.color : nullptr,
-                             rt) ||
+      if (!Gl::rasterizeText(
+              text, ts, s, bake ? &fillPaint_.color : nullptr, rt) ||
           !gl_.addText(key, rt, e)) {
-        warnOnce("fillText(): the text is too large for the glyph atlas; "
-                 "nothing drawn");
+        warnOnce("fillText(): the text is too large for the glyph atlas; nothing drawn");
         return;
       }
     }
@@ -8647,8 +4083,7 @@ private:
     prepareNormal();
     gl_.setBlend(composite_);
     const float qx = bx + e.offX, qy = by + e.offY;
-    const float qw = static_cast<float>(e.w) / s,
-                qh = static_cast<float>(e.h) / s;
+    const float qw = static_cast<float>(e.w) / s, qh = static_cast<float>(e.h) / s;
     if (hasShadow()) {
       gl_.setMask(e.color ? 3 : 1); // the glyph's silhouette, in shadow colour
       gl_.setPaintSolid();
@@ -8674,9 +4109,9 @@ private:
                          float y) {
     std::vector<liteui_canvas_gl::OutlineContour> oc;
     liteui_canvas_gl::TextBox box;
-    if (!Gl::outlineText(text, ts, 0.1f / scaleFactor(), oc, box)) {
-      warnOnce("strokeText(): the glyph outlines could not be obtained; "
-               "nothing drawn");
+    if (!Gl::outlineText(text, ts, 0.1f / scaleFactor(), oc,
+                                       box)) {
+      warnOnce("strokeText(): the glyph outlines could not be obtained; nothing drawn");
       return;
     }
     float bx, by;
@@ -8706,7 +4141,9 @@ private:
       if (s == what)
         return;
     seen.emplace_back(what);
-    fprintf(stderr, "liteui [canvas GL]: %s\n", what);
+    fprintf(stderr,
+            "liteui [canvas GL]: %s\n",
+            what);
   }
 
   Gl &gl_;
@@ -8714,9 +4151,8 @@ private:
   const View::Computed *imageCacheOwner_;
 
   Mat ctm_;
-  Mat base_; // device scale; identity at dpr == 1
-  float logicalW_ = 0,
-        logicalH_ = 0; // width()/height(); width_/height_ are device px
+  Mat base_;                           // device scale; identity at dpr == 1
+  float logicalW_ = 0, logicalH_ = 0; // width()/height(); width_/height_ are device px
   float dpr_ = 1.0f;
   Paint fillPaint_ = Paint::solid(Color{0, 0, 0, 255});
   Paint strokePaint_ = Paint::solid(Color{0, 0, 0, 255});
@@ -8746,6 +4182,10 @@ private:
 using CanvasContextImpl = GlCanvasContext<liteui_canvas_gl::Renderer>;
 
 #endif
+
+
+
+
 
 #if !defined(_WIN32)
 inline Key xkbKeysymToKey(xkb_keysym_t sym) {
@@ -9005,7 +4445,7 @@ private:
   bool hasRoot_ = false;
   static inline LiteUIImpl *activeInstance_ = nullptr;
 
-  std::function<void()> wakeHandler_;  // see setWakeHandler
+  std::function<void()> wakeHandler_; // see setWakeHandler
   std::function<void()> scaleChanged_; // see setScaleChangedHandler
   std::function<void()> onCloseRequest_;
   void handleCloseRequested() {
@@ -9316,8 +4756,7 @@ private:
   bool endScrollPress(float x, float y, const PointerEvent *e = nullptr) {
     bool changed = false;
     const uint32_t pid = e ? e->pointerId : liteui_pointer::kMousePointerId;
-    const bool owner =
-        scrollDrag_.mode != DragMode::None && scrollOwner_ == pid;
+    const bool owner = scrollDrag_.mode != DragMode::None && scrollOwner_ == pid;
     if (!owner ||
         (scrollDrag_.mode == DragMode::ContentPan && !scrollDrag_.moved))
       changed = e ? ptrRouter_.up(*e) : endPress(x, y);
@@ -9725,6 +5164,7 @@ private:
   // messages into calls on this; see liteui_pointer::Router.
   liteui_pointer::Router ptrRouter_;
 
+
   // Set by checkForUpdates whenever reconcileChildren actually rebuilt a
   // child list; consumed (and cleared) by pollAndRelayout above.
   bool structureChanged_ = false;
@@ -9872,8 +5312,8 @@ private:
     // sender (Explorer) once allowed. (This does not help the OLE path.)
     using FilterFn = BOOL(WINAPI *)(HWND, UINT, DWORD, void *);
     if (HMODULE u = GetModuleHandleW(L"user32.dll")) {
-      auto *fn = reinterpret_cast<FilterFn>(reinterpret_cast<void *>(
-          GetProcAddress(u, "ChangeWindowMessageFilterEx")));
+      auto *fn = reinterpret_cast<FilterFn>(
+          reinterpret_cast<void *>(GetProcAddress(u, "ChangeWindowMessageFilterEx")));
       if (fn)
         for (const UINT m : {static_cast<UINT>(WM_DROPFILES),
                              static_cast<UINT>(WM_COPYDATA), 0x0049u})
@@ -9902,6 +5342,7 @@ private:
 #endif
 
   liteui_drop::Dispatcher dropDisp_{ptrRouter_};
+
 
   // Called by both platform backends on every key press. Checks
   // shortcuts_ first (global, focus-independent), then falls through to
@@ -9997,12 +5438,11 @@ private:
     refreshCursor();
   }
 
-  // ---- Pen and touch
-  // ---------------------------------------------------------- Backends deliver
-  // pen/finger input as *frames*: the full state of one pointer at one instant,
-  // plus every position it reported since the last frame. feedPointer() turns
-  // that into router events, so the backends only translate native data and
-  // never reimplement press/release bookkeeping.
+  // ---- Pen and touch ----------------------------------------------------------
+  // Backends deliver pen/finger input as *frames*: the full state of one
+  // pointer at one instant, plus every position it reported since the last
+  // frame. feedPointer() turns that into router events, so the backends only
+  // translate native data and never reimplement press/release bookkeeping.
 
   // Id ranges: the mouse is 1; fingers and pens are numbered by the backend
   // from these bases so they can never collide.
@@ -10013,10 +5453,10 @@ private:
     uint32_t id = 0;
     PointerType type = PointerType::Touch;
     bool primary = true;
-    float x = 0, y = 0;  // window coordinates of the latest position
-    uint8_t buttons = 0; // buttonBit mask that should be held NOW
-                         // (tip/finger contact = Left, barrel = Right,
-                         // second barrel = Middle)
+    float x = 0, y = 0;     // window coordinates of the latest position
+    uint8_t buttons = 0;    // buttonBit mask that should be held NOW
+                            // (tip/finger contact = Left, barrel = Right,
+                            // second barrel = Middle)
     float pressure = 0, tiltX = 0, tiltY = 0, twist = 0;
     bool eraser = false;
     uint64_t timeMs = 0;
@@ -10243,8 +5683,9 @@ private:
   static void enablePerMonitorDpiAwareness() {
 #if !defined(LITEUI_NO_DPI_AWARENESS)
     using Fn = BOOL(WINAPI *)(HANDLE);
-    static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(
-        GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+    static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                       "SetProcessDpiAwarenessContext")));
     if (fn) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
       fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
 #endif
@@ -10351,15 +5792,17 @@ private:
     // BGRA support is required for Direct2D interop. Try the GPU first,
     // fall back to WARP (Microsoft's software rasterizer) so the library
     // still runs on a machine without a usable GPU/driver.
-    const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,
+                                        D3D_FEATURE_LEVEL_10_1,
+                                        D3D_FEATURE_LEVEL_10_0};
     HRESULT hr = E_FAIL;
     const D3D_DRIVER_TYPE types[] = {D3D_DRIVER_TYPE_HARDWARE,
                                      D3D_DRIVER_TYPE_WARP};
     for (D3D_DRIVER_TYPE type : types) {
-      hr = D3D11CreateDevice(
-          nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
-          ARRAYSIZE(levels), D3D11_SDK_VERSION, &d3dDevice_, nullptr, nullptr);
+      hr = D3D11CreateDevice(nullptr, type, nullptr,
+                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                             ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                             &d3dDevice_, nullptr, nullptr);
       if (SUCCEEDED(hr))
         break;
     }
@@ -10472,9 +5915,9 @@ private:
     ID2D1SolidColorBrush *brush = nullptr;
     rt->CreateSolidColorBrush(toD2DColor(c), &brush);
     if (brush) {
-      rt->FillRectangle(
-          D2D1::RectF(snapPx(x), snapPx(y), snapPx(x + w), snapPx(y + h)),
-          brush);
+      rt->FillRectangle(D2D1::RectF(snapPx(x), snapPx(y), snapPx(x + w),
+                                    snapPx(y + h)),
+                        brush);
       brush->Release();
     }
   }
@@ -10547,13 +5990,12 @@ private:
                              toLogical(static_cast<float>(pt.y))));
   }
 
-  // ---- Pen and touch (WM_POINTER*, Windows 8+)
-  // --------------------------------- Pen and finger input arrives as
-  // WM_POINTERDOWN/UPDATE/UP. We handle those two pointer types ourselves and
-  // return 0, which also stops Windows from promoting them to fake mouse
-  // messages; mouse and touchpad pointers are passed to DefWindowProc, which
-  // promotes them to the WM_MOUSE* messages the rest of this file already
-  // handles.
+  // ---- Pen and touch (WM_POINTER*, Windows 8+) ---------------------------------
+  // Pen and finger input arrives as WM_POINTERDOWN/UPDATE/UP. We handle those
+  // two pointer types ourselves and return 0, which also stops Windows from
+  // promoting them to fake mouse messages; mouse and touchpad pointers are
+  // passed to DefWindowProc, which promotes them to the WM_MOUSE* messages the
+  // rest of this file already handles.
 
   // Hover of the mouse (so a pen leaving range doesn't leave a stale hover):
   // re-derive it from where the mouse is, or un-hover everything if it isn't
@@ -10598,8 +6040,7 @@ private:
       auto sampleOf = [&](const POINTER_PEN_INFO &pi) {
         PointerSample sm;
         clientPos(pi.pointerInfo, sm.x, sm.y);
-        const bool contact =
-            (pi.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        const bool contact = (pi.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
         sm.pressure = (pi.penMask & PEN_MASK_PRESSURE)
                           ? static_cast<float>(pi.pressure) / 1024.0f // 0..1024
                           : (contact ? 0.5f : 0.0f);
@@ -10609,8 +6050,7 @@ private:
           sm.tiltY = static_cast<float>(pi.tiltY);
         if (pi.penMask & PEN_MASK_ROTATION)
           sm.twist = static_cast<float>(pi.rotation); // degrees, 0..359
-        sm.timeMs =
-            pi.pointerInfo.dwTime ? widenMs32(pi.pointerInfo.dwTime) : 0;
+        sm.timeMs = pi.pointerInfo.dwTime ? widenMs32(pi.pointerInfo.dwTime) : 0;
         return sm;
       };
       // Every sample since the last message, oldest first (the history call
@@ -10653,8 +6093,7 @@ private:
         sm.pressure = (ti.touchMask & TOUCH_MASK_PRESSURE)
                           ? static_cast<float>(ti.pressure) / 1024.0f
                           : 0.5f;
-        sm.timeMs =
-            ti.pointerInfo.dwTime ? widenMs32(ti.pointerInfo.dwTime) : 0;
+        sm.timeMs = ti.pointerInfo.dwTime ? widenMs32(ti.pointerInfo.dwTime) : 0;
         return sm;
       };
       // No stray move on the down or up itself; those carry the position.
@@ -10835,9 +6274,9 @@ private:
         POINT pt;
         GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        SetCursor(
-            self->cursorHandleAt(self->toLogical(static_cast<float>(pt.x)),
-                                 self->toLogical(static_cast<float>(pt.y))));
+        SetCursor(self->cursorHandleAt(
+            self->toLogical(static_cast<float>(pt.x)),
+            self->toLogical(static_cast<float>(pt.y))));
         return TRUE;
       }
       return DefWindowProcW(hwnd, msg, wp, lp);
@@ -10946,10 +6385,10 @@ private:
         // decrease scrollY — hence the negation. A delta that isn't a whole
         // number of notches comes from a precision touchpad/wheel.
         bool precise = std::fmod(std::abs(notches), 1.0f) != 0.0f;
-        bool changed =
-            self->dispatchWheel(self->toLogical(static_cast<float>(pt.x)),
-                                self->toLogical(static_cast<float>(pt.y)), 0.0f,
-                                -notches * 40.0f, precise);
+        bool changed = self->dispatchWheel(
+            self->toLogical(static_cast<float>(pt.x)),
+            self->toLogical(static_cast<float>(pt.y)), 0.0f,
+                                           -notches * 40.0f, precise);
         if (changed && self->hwnd_)
           InvalidateRect(self->hwnd_, nullptr, FALSE);
       }
@@ -10968,7 +6407,8 @@ private:
         bool precise = std::fmod(std::abs(notches), 1.0f) != 0.0f;
         if (self->dispatchWheel(self->toLogical(static_cast<float>(pt.x)),
                                 self->toLogical(static_cast<float>(pt.y)),
-                                notches * 40.0f, 0.0f, precise) &&
+                                notches * 40.0f,
+                                0.0f, precise) &&
             self->hwnd_)
           InvalidateRect(self->hwnd_, nullptr, FALSE);
       }
@@ -11060,22 +6500,14 @@ private:
         const int b = self->toPhysical(kResizeBorder);
         const bool l = pt.x < wr.left + b, r = pt.x >= wr.right - b;
         const bool t = pt.y < wr.top + b, bt = pt.y >= wr.bottom - b;
-        if (t && l)
-          return HTTOPLEFT;
-        if (t && r)
-          return HTTOPRIGHT;
-        if (bt && l)
-          return HTBOTTOMLEFT;
-        if (bt && r)
-          return HTBOTTOMRIGHT;
-        if (l)
-          return HTLEFT;
-        if (r)
-          return HTRIGHT;
-        if (t)
-          return HTTOP;
-        if (bt)
-          return HTBOTTOM;
+        if (t && l) return HTTOPLEFT;
+        if (t && r) return HTTOPRIGHT;
+        if (bt && l) return HTBOTTOMLEFT;
+        if (bt && r) return HTBOTTOMRIGHT;
+        if (l) return HTLEFT;
+        if (r) return HTRIGHT;
+        if (t) return HTTOP;
+        if (bt) return HTBOTTOM;
       }
       return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -11318,9 +6750,8 @@ private:
   // Direct3D 11 device as the window — whenever that size has changed
   // since it was last built, then v.onPaint is (re)invoked into it
   // whenever the size changed OR damage was reported through Canvas::damage
-  // (canvasNeedsRedraw starts true, so this always happens at least once). A
-  // plain repaint with neither condition true is a no-op: the previous frame's
-  // texture is simply reused.
+  // (canvasNeedsRedraw starts true, so this always happens at least once). A plain repaint with neither condition
+  // true is a no-op: the previous frame's texture is simply reused.
   void ensureCanvasTarget(const View &v) {
     if (!canvasDc_)
       return;
@@ -11347,11 +6778,12 @@ private:
                             D2D1_ALPHA_MODE_PREMULTIPLIED),
           dpi(), dpi());
       canvasDc_->CreateBitmap(
-          D2D1::SizeU(
-              static_cast<UINT32>(std::max(
-                  1, static_cast<int>(std::ceil(innerW * scale_ - 0.001f)))),
-              static_cast<UINT32>(std::max(
-                  1, static_cast<int>(std::ceil(innerH * scale_ - 0.001f))))),
+          D2D1::SizeU(static_cast<UINT32>(std::max(
+                          1, static_cast<int>(
+                                 std::ceil(innerW * scale_ - 0.001f)))),
+                      static_cast<UINT32>(std::max(
+                          1, static_cast<int>(
+                                 std::ceil(innerH * scale_ - 0.001f))))),
           nullptr, 0, &props, &v.computed.canvasBitmap);
       v.computed.canvasBuiltForWidth = innerW;
       v.computed.canvasBuiltForHeight = innerH;
@@ -11381,8 +6813,9 @@ private:
           // inside it, and a COPY-blend fill of transparent black clears just
           // that box (the same primitive clearRect uses).
           const float k = 1.0f / scale_;
-          const D2D1_RECT_F box = D2D1::RectF(plan.dev.x0 * k, plan.dev.y0 * k,
-                                              plan.dev.x1 * k, plan.dev.y1 * k);
+          const D2D1_RECT_F box =
+              D2D1::RectF(plan.dev.x0 * k, plan.dev.y0 * k, plan.dev.x1 * k,
+                          plan.dev.y1 * k);
           canvasDc_->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_ALIASED);
           pushedClip = true;
           ID2D1SolidColorBrush *clearBrush = nullptr;
@@ -11437,8 +6870,8 @@ private:
     const float l = std::round(x * scale_) / scale_;
     const float t = std::round(y * scale_) / scale_;
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt->DrawBitmap(
-        bmp, D2D1::RectF(l, t, l + px.width / scale_, t + px.height / scale_));
+    rt->DrawBitmap(bmp, D2D1::RectF(l, t, l + px.width / scale_,
+                                    t + px.height / scale_));
   }
 
   // `clip` is the accumulated visible region from scrollable ancestors.
@@ -11665,16 +7098,15 @@ private:
   // LITEUI_SCALE=<float> in the environment overrides this (testing, or
   // compositors without either protocol; fractional values need wp_viewporter).
   float scale_ = 1.0f;
-  int bufferScale_ =
-      1; // integer scale set on the surface (non-fractional path)
+  int bufferScale_ = 1;           // integer scale set on the surface (non-fractional path)
   bool fractionalActive_ = false; // buffer size is mapped through wp_viewport
   int cursorScale_ = 1;           // integer scale of the loaded cursor theme
   wp_viewporter *viewporter_ = nullptr;
   wp_viewport *viewport_ = nullptr;
   wp_fractional_scale_manager_v1 *fracMgr_ = nullptr;
   wp_fractional_scale_v1 *fracScale_ = nullptr;
-  uint32_t fracPreferred_ = 0;    // preferred_scale, in 120ths; 0 = none yet
-  int surfacePreferredScale_ = 0; // wl_surface.preferred_buffer_scale; 0 = none
+  uint32_t fracPreferred_ = 0;     // preferred_scale, in 120ths; 0 = none yet
+  int surfacePreferredScale_ = 0;  // wl_surface.preferred_buffer_scale; 0 = none
   struct OutputInfo {
     wl_output *output;
     int scale;
@@ -11715,8 +7147,7 @@ private:
     float s = 1.0f;
     bool frac = false;
     const char *forced = std::getenv("LITEUI_SCALE");
-    const float forcedValue =
-        forced ? static_cast<float>(std::atof(forced)) : 0.0f;
+    const float forcedValue = forced ? static_cast<float>(std::atof(forced)) : 0.0f;
     if (forcedValue >= 1.0f) {
       if (viewport_) {
         s = forcedValue;
@@ -11876,7 +7307,7 @@ private:
   EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
   EGLContext eglContext_ = EGL_NO_CONTEXT;
   EGLSurface eglSurface_ = EGL_NO_SURFACE;
-  bool eglReady_ = false;         // true once initEgl() has completed
+  bool eglReady_ = false; // true once initEgl() has completed
   EGLConfig eglConfig_ = nullptr; // kept so a lost context can be recreated
   bool recoveringContext_ = false;
   int contextLossStreak_ = 0; // consecutive lost swaps (recovery gives up at 3)
@@ -12041,7 +7472,7 @@ private:
   // event.
   static constexpr xdg_wm_base_listener wmBaseListener = {wmBasePing};
 
-  // Called when the compositor wants us to (re)configure our xdg_surface.
+// Called when the compositor wants us to (re)configure our xdg_surface.
   static void surfaceConfigure(void *data, xdg_surface *xs, uint32_t serial) {
     // Recover the LiteUI instance this callback belongs to.
     auto *self = static_cast<LiteUIImpl *>(data);
@@ -12115,15 +7546,14 @@ private:
   // Listener struct binding the two seat callbacks above to wl_seat's events.
   static constexpr wl_seat_listener seatListener = {seatCapabilities, seatName};
 
-  // ---- Touch (wl_touch) and pen (zwp_tablet_v2)
-  // --------------------------------- Both report in *frames*: a burst of
-  // events describing one instant, closed by a frame event. We fold each frame
-  // into a state per finger / pen tool, and hand it to feedPointer(). A frame
-  // that only moves things is parked and applied once per event-loop iteration
-  // with every sample it collected (so a 400 Hz pen costs one handler call per
-  // display frame yet loses nothing — PointerEvent::coalesced); a frame that
-  // presses, lifts, or changes a button first applies everything older, so
-  // ordering is preserved.
+  // ---- Touch (wl_touch) and pen (zwp_tablet_v2) ---------------------------------
+  // Both report in *frames*: a burst of events describing one instant, closed
+  // by a frame event. We fold each frame into a state per finger / pen tool,
+  // and hand it to feedPointer(). A frame that only moves things is parked and
+  // applied once per event-loop iteration with every sample it collected (so a
+  // 400 Hz pen costs one handler call per display frame yet loses nothing —
+  // PointerEvent::coalesced); a frame that presses, lifts, or changes a button
+  // first applies everything older, so ordering is preserved.
 
   // One finger currently on the surface.
   struct TouchPoint {
@@ -12131,8 +7561,8 @@ private:
     uint32_t id = 0;      // ours: unique for the process lifetime
     bool primary = false; // the first finger down while no other was
     float x = 0, y = 0;
-    bool isNew = true;   // down seen, not yet delivered
-    bool lifted = false; // up seen, not yet delivered
+    bool isNew = true;    // down seen, not yet delivered
+    bool lifted = false;  // up seen, not yet delivered
     uint64_t timeMs = 0;
     std::vector<PointerSample> pending; // motion not yet delivered
   };
@@ -12152,7 +7582,7 @@ private:
     // Set by the events of the frame being assembled; consumed at frame().
     bool dirty = false, proxIn = false, proxOut = false;
     uint32_t proxSerial = 0;
-    uint8_t desired = 0; // buttonBit mask the pen should hold after the frame
+    uint8_t desired = 0;   // buttonBit mask the pen should hold after the frame
     uint64_t lastMs = 0;
     std::vector<PointerSample> pending;
   };
@@ -12163,8 +7593,7 @@ private:
   bool penTouchPending_ = false;
 
   zwp_tablet_manager_v2 *tabletManager_ = nullptr;
-  // Native clipboard (wl_data_device): see
-  // liteui_clipboard::detail::WlClipboard.
+  // Native clipboard (wl_data_device): see liteui_clipboard::detail::WlClipboard.
   liteui_clipboard::detail::WlClipboard wlClip_;
   zwp_tablet_seat_v2 *tabletSeat_ = nullptr;
   wl_touch *touch_ = nullptr;
@@ -12203,8 +7632,7 @@ private:
 
   // Sends a pen's parked motion together with its current button state.
   bool flushTool(TabletTool &t) {
-    if (!t.havePosition ||
-        (!t.inProximity && t.desired == 0 && t.pending.empty()))
+    if (!t.havePosition || (!t.inProximity && t.desired == 0 && t.pending.empty()))
       return false;
     PointerFrame f;
     f.id = t.id;
@@ -12369,8 +7797,7 @@ private:
       setToolCursor(t);
     t.lastMs = ms;
     if (t.dirty && t.havePosition)
-      t.pending.push_back(
-          {t.x, t.y, t.pressure, t.tiltX, t.tiltY, t.twist, ms});
+      t.pending.push_back({t.x, t.y, t.pressure, t.tiltX, t.tiltY, t.twist, ms});
 
     uint8_t desired = 0;
     if (t.inProximity && !t.proxOut) {
@@ -12401,9 +7828,7 @@ private:
       redraw();
   }
 
-  static TabletTool *toolOf(void *data) {
-    return static_cast<TabletTool *>(data);
-  }
+  static TabletTool *toolOf(void *data) { return static_cast<TabletTool *>(data); }
   static void toolType(void *data, zwp_tablet_tool_v2 *, uint32_t type) {
     toolOf(data)->eraser = type == ZWP_TABLET_TOOL_V2_TYPE_ERASER;
   }
@@ -12477,24 +7902,11 @@ private:
     t->owner->processToolFrame(*t, widenMs32(time));
   }
   static constexpr zwp_tablet_tool_v2_listener toolListener = {
-      toolType,
-      toolIgnore2,
-      toolIgnore2,
-      toolIgnore1,
-      toolIgnoreNone,
-      toolRemoved,
-      toolProximityIn,
-      toolProximityOut,
-      toolDown,
-      toolUp,
-      toolMotion,
-      toolPressure,
-      toolIgnore1 /*distance*/,
-      toolTilt,
-      toolRotation,
-      toolIgnoreI /*slider*/,
-      toolIgnoreWheel,
-      toolButton,
+      toolType,       toolIgnore2,    toolIgnore2,    toolIgnore1,
+      toolIgnoreNone, toolRemoved,    toolProximityIn, toolProximityOut,
+      toolDown,       toolUp,         toolMotion,     toolPressure,
+      toolIgnore1 /*distance*/,       toolTilt,       toolRotation,
+      toolIgnoreI /*slider*/,         toolIgnoreWheel, toolButton,
       toolFrame};
 
   static void tabletSeatTabletAdded(void *, zwp_tablet_seat_v2 *,
@@ -12640,8 +8052,8 @@ private:
     a.hasValue = true;
     self->axisPending_ = true;
 #ifdef WL_POINTER_FRAME_SINCE_VERSION
-    if (self->pointer_ && wl_pointer_get_version(self->pointer_) >=
-                              WL_POINTER_FRAME_SINCE_VERSION)
+    if (self->pointer_ &&
+        wl_pointer_get_version(self->pointer_) >= WL_POINTER_FRAME_SINCE_VERSION)
       return; // v5+: wait for frame()
 #endif
     self->flushAxisFrame(); // v1-4: no frame event will ever arrive
@@ -12715,9 +8127,9 @@ private:
       return; // e.g. an axis_stop-only frame
 
     flushPendingMotion(); // hit-test against the up-to-date position
-    bool changed =
-        dispatchWheel(static_cast<float>(pointer_x_),
-                      static_cast<float>(pointer_y_), r.dx, r.dy, r.precise);
+    bool changed = dispatchWheel(static_cast<float>(pointer_x_),
+                                 static_cast<float>(pointer_y_), r.dx, r.dy,
+                                 r.precise);
     if (changed)
       redraw();
   }
@@ -12974,27 +8386,25 @@ private:
     }
     // If instead this global is the tablet manager (pens)...
     else if (strcmp(interface, zwp_tablet_manager_v2_interface.name) == 0) {
-      self->tabletManager_ =
-          static_cast<zwp_tablet_manager_v2 *>(wl_registry_bind(
-              registry, name, &zwp_tablet_manager_v2_interface, 1));
+      self->tabletManager_ = static_cast<zwp_tablet_manager_v2 *>(
+          wl_registry_bind(registry, name, &zwp_tablet_manager_v2_interface, 1));
       self->maybeCreateTabletSeat();
     }
     // HiDPI: an output (its integer scale), the viewporter, and the
     // fractional-scale manager.
     else if (strcmp(interface, wl_output_interface.name) == 0) {
-      auto *o = static_cast<wl_output *>(
-          wl_registry_bind(registry, name, &wl_output_interface,
-                           std::min<uint32_t>(version, 2)));
+      auto *o = static_cast<wl_output *>(wl_registry_bind(
+          registry, name, &wl_output_interface, std::min<uint32_t>(version, 2)));
       self->outputs_.push_back({o, 1, false});
       wl_output_add_listener(o, &outputListener, self);
     } else if (strcmp(interface, wp_viewporter_interface.name) == 0) {
       self->viewporter_ = static_cast<wp_viewporter *>(
           wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
-    } else if (strcmp(interface,
-                      wp_fractional_scale_manager_v1_interface.name) == 0) {
-      self->fracMgr_ =
-          static_cast<wp_fractional_scale_manager_v1 *>(wl_registry_bind(
-              registry, name, &wp_fractional_scale_manager_v1_interface, 1));
+    } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) ==
+               0) {
+      self->fracMgr_ = static_cast<wp_fractional_scale_manager_v1 *>(
+          wl_registry_bind(registry, name,
+                           &wp_fractional_scale_manager_v1_interface, 1));
     }
     // If instead this global is the decoration-manager interface...
     else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) ==
@@ -13182,8 +8592,7 @@ private:
   void resize(int newWidth, int newHeight) {
     width_ = newWidth;
     height_ = newHeight;
-    applyScaleGeometry(); // buffer = logical size * scale_, mapped to width_ x
-                          // height_
+    applyScaleGeometry(); // buffer = logical size * scale_, mapped to width_ x height_
     relayout();
 
     pollAndRelayout();
@@ -13434,14 +8843,10 @@ private:
     // Scissor is in device pixels: scale, expanding outwards to whole pixels
     // so a fractional edge never clips a partially covered pixel away.
     const int bw = bufferW(), bh = bufferH();
-    const int px0 =
-        std::clamp(static_cast<int>(std::floor(x0 * scale_)), 0, bw);
-    const int px1 =
-        std::clamp(static_cast<int>(std::ceil(x1 * scale_)), px0, bw);
-    const int py0 =
-        std::clamp(static_cast<int>(std::floor(y0 * scale_)), 0, bh);
-    const int py1 =
-        std::clamp(static_cast<int>(std::ceil(y1 * scale_)), py0, bh);
+    const int px0 = std::clamp(static_cast<int>(std::floor(x0 * scale_)), 0, bw);
+    const int px1 = std::clamp(static_cast<int>(std::ceil(x1 * scale_)), px0, bw);
+    const int py0 = std::clamp(static_cast<int>(std::floor(y0 * scale_)), 0, bh);
+    const int py1 = std::clamp(static_cast<int>(std::ceil(y1 * scale_)), py0, bh);
     glScissor(px0, bh - py1, px1 - px0, py1 - py0);
   }
 
@@ -13708,18 +9113,17 @@ private:
     if (v.computed.canvasNeedsRedraw && v.onPaint) {
       // Repaint only the damaged box (see liteui_canvas_damage::plan); a
       // full request (first paint, resize, device loss) repaints everything.
-      const auto plan = liteui_canvas_damage::plan(v.computed.canvasFullRepaint,
-                                                   v.computed.canvasDamageRect,
-                                                   scale_, pw, ph);
+      const auto plan = liteui_canvas_damage::plan(
+          v.computed.canvasFullRepaint, v.computed.canvasDamageRect, scale_, pw,
+          ph);
       if (!plan.nothing) {
         canvasGl_.begin(v.computed, pw, ph, plan.full ? nullptr : &plan.dev);
         {
           // The target is pw x ph device pixels; the context draws in
           // logical units (iw x ih) with a base transform of scale_.
-          CanvasContextImpl ctx(
-              canvasGl_, scale_ == 1.0f ? static_cast<float>(iw) : innerW,
-              scale_ == 1.0f ? static_cast<float>(ih) : innerH, &v.computed,
-              scale_);
+          CanvasContextImpl ctx(canvasGl_, scale_ == 1.0f ? static_cast<float>(iw) : innerW,
+                                scale_ == 1.0f ? static_cast<float>(ih) : innerH,
+                                &v.computed, scale_);
           static_cast<CanvasContext &>(ctx).setDamageState(plan.logical,
                                                            plan.full);
           v.onPaint(ctx);
@@ -13750,8 +9154,7 @@ private:
     float x = snapPx(v.computed.x + pad.left);
     float y = snapPx(v.computed.y + pad.top);
     glUniform2f(canvasUPos_, x, y);
-    glUniform2f(canvasUSize_,
-                deviceDimF(v.computed.canvasBuiltForWidth) / scale_,
+    glUniform2f(canvasUSize_, deviceDimF(v.computed.canvasBuiltForWidth) / scale_,
                 deviceDimF(v.computed.canvasBuiltForHeight) / scale_);
     glUniform2f(canvasUScreen_, static_cast<float>(width_),
                 static_cast<float>(height_));
@@ -13949,8 +9352,7 @@ private:
     // (beginScrollPress) — a thumb grab or track click consumes it entirely;
     // anything else becomes the ordinary pending-click press, resolved later
     // in handleRelease(). Only the left button interacts with scrollbars.
-    float x = static_cast<float>(pointer_x_),
-          y = static_cast<float>(pointer_y_);
+    float x = static_cast<float>(pointer_x_), y = static_cast<float>(pointer_y_);
     if (btn != MouseButton::Left || !beginScrollPress(x, y))
       beginPress(x, y, btn);
     redraw();
@@ -14030,8 +9432,8 @@ inline LiteUIImpl::LiteUIImpl(const std::string &title, int w, int h,
     // WS_THICKFRAME is what lets Windows size the window at all; the frame
     // itself is removed again in WM_NCCALCSIZE and replaced by our own
     // edge hit-testing in WM_NCHITTEST.
-    style =
-        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
+            WS_MAXIMIZEBOX;
     // CW_USEDEFAULT only means "let Windows pick" for overlapped windows,
     // so center the window in the work area ourselves.
     RECT wa{};
@@ -14885,8 +10287,7 @@ inline void LiteUIImpl::setRoot(View view) {
   // about to be destroyed (freeTextResources() below, then replaced) —
   // leaving any of these pointing at it would dangle the moment the old
   // tree's destructor runs, and the next dispatched event (a keypress
-  // via focusedView_, a scroll via scrollDrag_.target, ...) would then
-  // use-after-free.
+  // via focusedView_, a scroll via scrollDrag_.target, ...) would then use-after-free.
   focusedView_ = nullptr;
   ptrRouter_.invalidate();
   scrollDrag_ = ScrollDrag{};
@@ -15196,17 +10597,17 @@ std::optional<CanvasImage> CanvasContext::getImageData(float x, float y,
 void CanvasContext::putImageData(const CanvasImage &img, float dx, float dy) {
   static_cast<CanvasContextImpl *>(this)->putImageData(img, dx, dy);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
-                                float dx, float dy) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
+                                float dy) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, dx, dy);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
-                                float dx, float dy, float dw, float dh) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
+                                float dy, float dw, float dh) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, dx, dy, dw, dh);
 }
-void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex,
-                                float sx, float sy, float sw, float sh,
-                                float dx, float dy, float dw, float dh) {
+void CanvasContext::drawTexture(const std::shared_ptr<CanvasTexture> &tex, float sx,
+                                float sy, float sw, float sh, float dx,
+                                float dy, float dw, float dh) {
   static_cast<CanvasContextImpl *>(this)->drawTexture(tex, sx, sy, sw, sh, dx,
                                                       dy, dw, dh);
 }
@@ -15259,3 +10660,4 @@ void LiteUI::setFileDropHandler(std::function<void(DropEvent &)> fn) {
 void LiteUI::setWakeHandler(std::function<void()> fn) {
   p_->setWakeHandler(std::move(fn));
 }
+

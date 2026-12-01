@@ -1,9 +1,8 @@
 // src/core/drop.cpp
-
+//
+// Drag-and-drop helpers and dispatcher.
 
 #include "core/drop.hpp"
-#include "liteui/core/events.hpp"
-#include "liteui/layout/view.hpp"
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +10,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "liteui/core/events.hpp"
+#include "liteui/layout/view.hpp"
 
 namespace liteui_drop {
 
@@ -48,8 +49,8 @@ bool startsWithNoCase(const std::string &s, const char *prefix) {
   return true;
 }
 
-std::vector<std::string> parseUriList(const std::string &data,
-                                      std::vector<std::string> *other) {
+std::vector<std::string>
+parseUriList(const std::string &data, std::vector<std::string> *other) {
   std::vector<std::string> paths;
   size_t pos = 0;
   while (pos <= data.size()) {
@@ -58,8 +59,8 @@ std::vector<std::string> parseUriList(const std::string &data,
       end = data.size();
     std::string line = data.substr(pos, end - pos);
     pos = end + 1;
-    while (!line.empty() &&
-           (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' ||
+                             line.back() == '\t'))
       line.pop_back();
     if (line.empty() || line[0] == '#')
       continue;
@@ -72,8 +73,8 @@ std::vector<std::string> parseUriList(const std::string &data,
     std::string path;
     if (rest.rfind("//", 0) == 0) {
       const size_t slash = rest.find('/', 2);
-      const std::string host = rest.substr(
-          2, slash == std::string::npos ? std::string::npos : slash - 2);
+      const std::string host =
+          rest.substr(2, slash == std::string::npos ? std::string::npos : slash - 2);
       if (slash == std::string::npos)
         continue;
       if (!host.empty() && host != "localhost")
@@ -180,114 +181,112 @@ std::vector<std::string> parseDropFiles(const uint8_t *p, size_t n) {
 }
 
 Hooks Dispatcher::hooks() {
-  Hooks h;
-  h.enter = [this](float x, float y, bool f, bool t) {
-    return enter(x, y, f, t);
-  };
-  h.over = [this](float x, float y) { return over(x, y); };
-  h.leave = [this] { leave(); };
-  h.drop = [this](float x, float y, std::vector<std::string> p, std::string t) {
-    return drop(x, y, std::move(p), std::move(t));
-  };
-  return h;
-}
+    Hooks h;
+    h.enter = [this](float x, float y, bool f, bool t) {
+      return enter(x, y, f, t);
+    };
+    h.over = [this](float x, float y) { return over(x, y); };
+    h.leave = [this] { leave(); };
+    h.drop = [this](float x, float y, std::vector<std::string> p,
+                    std::string t) { return drop(x, y, std::move(p), std::move(t)); };
+    return h;
+  }
 
 void Dispatcher::leave() {
-  bool ran = false;
-  View *t = target_;
-  target_ = nullptr;
-  if (t && gen_ == router_.generation() && t->onDragLeave) {
-    fire(*t, t->onDragLeave, lastX_, lastY_);
-    ran = true;
+    bool ran = false;
+    View *t = target_;
+    target_ = nullptr;
+    if (t && gen_ == router_.generation() && t->onDragLeave) {
+      fire(*t, t->onDragLeave, lastX_, lastY_);
+      ran = true;
+    }
+    if (ran)
+      after();
   }
-  if (ran)
-    after();
-}
 
-bool Dispatcher::drop(float x, float y, std::vector<std::string> paths,
-                      std::string text) {
-  leave(); // clears any highlight first
-  View *t = router_.dropTargetAt(x, y);
-  DropEvent e;
-  e.windowX = e.x = x;
-  e.windowY = e.y = y;
-  e.hasFiles = !paths.empty();
-  e.hasText = !text.empty();
-  e.paths = std::move(paths);
-  e.text = std::move(text);
-  if (modifiers)
-    e.mods = modifiers();
-  bool handled = false;
-  if (t) {
-    e.x = x - t->computed.x;
-    e.y = y - t->computed.y;
-    t->onDrop(e);
-    handled = true;
-  } else if (windowHandler) {
-    windowHandler(e);
-    handled = true;
+bool Dispatcher::drop(float x, float y, std::vector<std::string> paths, std::string text) {
+    leave(); // clears any highlight first
+    View *t = router_.dropTargetAt(x, y);
+    DropEvent e;
+    e.windowX = e.x = x;
+    e.windowY = e.y = y;
+    e.hasFiles = !paths.empty();
+    e.hasText = !text.empty();
+    e.paths = std::move(paths);
+    e.text = std::move(text);
+    if (modifiers)
+      e.mods = modifiers();
+    bool handled = false;
+    if (t) {
+      e.x = x - t->computed.x;
+      e.y = y - t->computed.y;
+      t->onDrop(e);
+      handled = true;
+    } else if (windowHandler) {
+      windowHandler(e);
+      handled = true;
+    }
+    if (handled)
+      after();
+    return handled;
   }
-  if (handled)
-    after();
-  return handled;
-}
 
 bool Dispatcher::move(float x, float y) {
-  lastX_ = x;
-  lastY_ = y;
-  View *t = router_.dropTargetAt(x, y);
-  uint64_t gen = router_.generation();
-  bool ran = false;
-  if (gen_ != gen)
-    target_ = nullptr; // tree rebuilt: the old pointer may dangle
-  if (t != target_) {
-    View *old = target_;
-    target_ = nullptr;
-    if (old && old->onDragLeave) {
-      fire(*old, old->onDragLeave, x, y);
-      ran = true;
-      if (router_.generation() != gen) { // the handler rebuilt the tree
-        gen = router_.generation();
-        t = router_.dropTargetAt(x, y);
+    lastX_ = x;
+    lastY_ = y;
+    View *t = router_.dropTargetAt(x, y);
+    uint64_t gen = router_.generation();
+    bool ran = false;
+    if (gen_ != gen)
+      target_ = nullptr; // tree rebuilt: the old pointer may dangle
+    if (t != target_) {
+      View *old = target_;
+      target_ = nullptr;
+      if (old && old->onDragLeave) {
+        fire(*old, old->onDragLeave, x, y);
+        ran = true;
+        if (router_.generation() != gen) { // the handler rebuilt the tree
+          gen = router_.generation();
+          t = router_.dropTargetAt(x, y);
+        }
+      }
+      target_ = t;
+      gen_ = gen;
+      if (t && t->onDragEnter) {
+        fire(*t, t->onDragEnter, x, y);
+        ran = true;
+        if (router_.generation() != gen) {
+          gen = router_.generation();
+          t = router_.dropTargetAt(x, y);
+          target_ = t;
+          gen_ = gen;
+        }
       }
     }
-    target_ = t;
-    gen_ = gen;
-    if (t && t->onDragEnter) {
-      fire(*t, t->onDragEnter, x, y);
+    if (t && t->onDragOver) {
+      fire(*t, t->onDragOver, x, y);
       ran = true;
       if (router_.generation() != gen) {
-        gen = router_.generation();
+        target_ = nullptr; // re-resolved by the next motion
         t = router_.dropTargetAt(x, y);
-        target_ = t;
-        gen_ = gen;
       }
     }
+    if (ran)
+      after();
+    return t != nullptr || (bool)windowHandler;
   }
-  if (t && t->onDragOver) {
-    fire(*t, t->onDragOver, x, y);
-    ran = true;
-    if (router_.generation() != gen) {
-      target_ = nullptr; // re-resolved by the next motion
-      t = router_.dropTargetAt(x, y);
-    }
-  }
-  if (ran)
-    after();
-  return t != nullptr || (bool)windowHandler;
-}
 
 void Dispatcher::fire(View &v, const DropHandler &h, float x, float y) {
-  DropEvent e;
-  e.windowX = x;
-  e.windowY = y;
-  e.x = x - v.computed.x;
-  e.y = y - v.computed.y;
-  e.hasFiles = files_;
-  e.hasText = text_;
-  if (modifiers)
-    e.mods = modifiers();
-  h(e);
-}
+    DropEvent e;
+    e.windowX = x;
+    e.windowY = y;
+    e.x = x - v.computed.x;
+    e.y = y - v.computed.y;
+    e.hasFiles = files_;
+    e.hasText = text_;
+    if (modifiers)
+      e.mods = modifiers();
+    h(e);
+  }
 
 } // namespace liteui_drop

@@ -53,6 +53,7 @@ struct Result {
 //  - Unknown source: a v120 / discrete count can only come from a wheel, so
 //    treat it as one; otherwise pass the raw value through, precise = false.
 // Wayland's sign (positive = down/right) already matches WheelEvent's.
-Result normalize(Source src, const Axis &vertical, const Axis &horizontal);
+Result normalize(Source src, const Axis &vertical,
+                        const Axis &horizontal);
 
 } // namespace liteui_wheel

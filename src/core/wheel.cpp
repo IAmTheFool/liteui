@@ -1,11 +1,13 @@
 // src/core/wheel.cpp
-
+//
+// Scroll-wheel normalization.
 
 #include "core/wheel.hpp"
 
 namespace liteui_wheel {
 
-Result normalize(Source src, const Axis &vertical, const Axis &horizontal) {
+Result normalize(Source src, const Axis &vertical,
+                        const Axis &horizontal) {
   Result r;
   r.precise = src == Source::Finger;
   const Axis *axes[2] = {&vertical, &horizontal};

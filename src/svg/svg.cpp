@@ -1,8 +1,8 @@
 // src/svg/svg.cpp
+//
+// SVG parser.
 
 #include "svg/svg.hpp"
-#include "liteui/core/color.hpp"
-#include "svg/xml.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "liteui/core/color.hpp"
+#include "svg/xml.hpp"
 
 namespace liteui_svg {
 
@@ -199,8 +201,8 @@ float parseOpacity(const std::string &s) {
 }
 
 void arcToCubics(std::vector<PathOp> &out, float x0, float y0, float rx,
-                 float ry, float xAxisRotDeg, bool largeArc, bool sweep,
-                 float x1, float y1) {
+                        float ry, float xAxisRotDeg, bool largeArc, bool sweep,
+                        float x1, float y1) {
   if (rx == 0 || ry == 0) {
     out.push_back({PathOp::Kind::Line, x1, y1});
     return;
@@ -430,8 +432,8 @@ std::vector<PathOp> parsePathData(const std::string &d) {
   return ops;
 }
 
-std::vector<PathOp> rectToOps(float x, float y, float w, float h, float rx,
-                              float ry) {
+std::vector<PathOp> rectToOps(float x, float y, float w, float h,
+                                     float rx, float ry) {
   std::vector<PathOp> ops;
   if (w <= 0 || h <= 0)
     return ops;
@@ -463,7 +465,8 @@ std::vector<PathOp> rectToOps(float x, float y, float w, float h, float rx,
   return ops;
 }
 
-std::vector<PathOp> ellipseToOps(float cx, float cy, float rx, float ry) {
+std::vector<PathOp> ellipseToOps(float cx, float cy, float rx,
+                                        float ry) {
   std::vector<PathOp> ops;
   if (rx <= 0 || ry <= 0)
     return ops;
@@ -598,7 +601,8 @@ Stylesheet parseStylesheet(const std::string &css) {
 
 InheritedStyle
 applyStyle(const std::unordered_map<std::string, std::string> &attrs,
-           const InheritedStyle &inherited, const Stylesheet *stylesheet) {
+           const InheritedStyle &inherited,
+           const Stylesheet *stylesheet) {
   InheritedStyle s = inherited;
   auto apply = [&](const std::string &key, const std::string &val) {
     Color c;
@@ -695,16 +699,16 @@ applyStyle(const std::unordered_map<std::string, std::string> &attrs,
 }
 
 float attrF(const std::unordered_map<std::string, std::string> &a,
-            const std::string &k, float def) {
+                   const std::string &k, float def) {
   auto it = a.find(k);
   return it == a.end() || it->second.empty()
              ? def
              : std::strtof(it->second.c_str(), nullptr);
 }
 
-void collectIds(
-    const liteui_xml::Node &node,
-    std::unordered_map<std::string, const liteui_xml::Node *> &idMap) {
+void
+collectIds(const liteui_xml::Node &node,
+           std::unordered_map<std::string, const liteui_xml::Node *> &idMap) {
   auto it = node.attrs.find("id");
   if (it != node.attrs.end() && !it->second.empty())
     idMap.emplace(it->second, &node); // first occurrence wins on duplicate ids
@@ -713,8 +717,8 @@ void collectIds(
 }
 
 void walk(const liteui_xml::Node &node, Mat2x3 parentTransform,
-          InheritedStyle inherited, Document &doc, WalkContext &ctx,
-          bool isUseTarget) {
+                 InheritedStyle inherited, Document &doc, WalkContext &ctx,
+                 bool isUseTarget) {
   Mat2x3 transform = parentTransform;
   auto txIt = node.attrs.find("transform");
   if (txIt != node.attrs.end())
@@ -872,7 +876,7 @@ std::optional<Document> parseString(const std::string &xml) {
 }
 
 std::optional<Document> parseFile(const std::string &path,
-                                  std::string *errorOut) {
+                                         std::string *errorOut) {
   FILE *fp = fopen(path.c_str(), "rb");
   if (!fp) {
     if (errorOut)

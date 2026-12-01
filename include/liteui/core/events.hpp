@@ -62,20 +62,20 @@ enum class PointerType : uint8_t { Mouse, Pen, Touch };
 // CSS's `cursor` keywords. `Inherit` (the default) means "use my parent's";
 // the root's fallback is `Default`.
 enum class Cursor : uint8_t {
-  Inherit, // CSS `inherit`/`auto`: take the nearest ancestor's cursor
-  Default, // the ordinary arrow
-  None,    // hide the cursor
-  Pointer, // hand, for things that are clickable
-  Text,    // I-beam
+  Inherit,    // CSS `inherit`/`auto`: take the nearest ancestor's cursor
+  Default,    // the ordinary arrow
+  None,       // hide the cursor
+  Pointer,    // hand, for things that are clickable
+  Text,       // I-beam
   Crosshair,
-  Move,     // four-way arrows
-  Grab,     // open hand
-  Grabbing, // closed hand
+  Move,       // four-way arrows
+  Grab,       // open hand
+  Grabbing,   // closed hand
   NotAllowed,
-  Wait,     // busy, blocks the UI
-  Progress, // busy, but still interactive
+  Wait,       // busy, blocks the UI
+  Progress,   // busy, but still interactive
   Help,
-  ResizeEW, // <->
+  ResizeEW,   // <->
   ResizeNS,
   ResizeNESW, // diagonal
   ResizeNWSE,
@@ -93,7 +93,7 @@ struct PointerSample {
 };
 
 struct PointerEvent {
-  float x = 0, y = 0; // local to the view whose handler is running
+  float x = 0, y = 0;         // local to the view whose handler is running
   float windowX = 0, windowY = 0;
   // Which pointer this is. The mouse is always 1; every pen tool and every
   // finger contact gets its own id for as long as it exists, so several
@@ -103,15 +103,15 @@ struct PointerEvent {
   // down (until it lifts); a pen.
   bool isPrimary = true;
   MouseButton button = MouseButton::None; // the button that changed (down/up)
-  uint8_t buttons = 0; // bitmask (buttonBit) of buttons currently held,
-                       // AFTER this event's change
+  uint8_t buttons = 0;        // bitmask (buttonBit) of buttons currently held,
+                              // AFTER this event's change
   KeyModifiers mods;
   PointerType type = PointerType::Mouse;
-  float pressure = 0.5f; // 0..1 (mouse: 0.5 while a button is held, else 0)
+  float pressure = 0.5f;      // 0..1 (mouse: 0.5 while a button is held, else 0)
   float tiltX = 0, tiltY = 0, twist = 0;
   bool eraser = false;
-  uint8_t clickCount = 0; // onClick / onDoubleClick only; 0 elsewhere
-  uint64_t timeMs = 0;    // monotonic milliseconds (arbitrary epoch)
+  uint8_t clickCount = 0;     // onClick / onDoubleClick only; 0 elsewhere
+  uint64_t timeMs = 0;        // monotonic milliseconds (arbitrary epoch)
 
   // onPointerMove only: EVERY position the pointer reported since the
   // previous move event, oldest first, ending with this event's own position
@@ -144,11 +144,11 @@ private:
 };
 
 struct WheelEvent {
-  float x = 0, y = 0; // local to the view whose handler is running
+  float x = 0, y = 0;         // local to the view whose handler is running
   float windowX = 0, windowY = 0;
-  float dx = 0, dy = 0; // pixels; +dy = content scrolls down, +dx = right
-  bool precise = false; // trackpad-style pixel deltas vs. a notched
-                        // wheel. Backends that cannot tell leave false.
+  float dx = 0, dy = 0;       // pixels; +dy = content scrolls down, +dx = right
+  bool precise = false;       // trackpad-style pixel deltas vs. a notched
+                              // wheel. Backends that cannot tell leave false.
   KeyModifiers mods;
   uint64_t timeMs = 0;
 
@@ -190,8 +190,8 @@ using WheelHandler = std::function<void(WheelEvent &)>;
 struct DropEvent {
   float x = 0, y = 0; // local to the view whose handler is running
   float windowX = 0, windowY = 0;
-  bool hasFiles = false;          // the drag carries files
-  bool hasText = false;           // the drag carries text or a URL
+  bool hasFiles = false; // the drag carries files
+  bool hasText = false;  // the drag carries text or a URL
   std::vector<std::string> paths; // onDrop only
   std::string text;               // onDrop only
   KeyModifiers mods;

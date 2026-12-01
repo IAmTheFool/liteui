@@ -1,9 +1,5 @@
 #pragma once
 
-#include "liteui/core/dynamic.hpp"
-#include "liteui/core/events.hpp"
-#include "liteui/core/input.hpp"
-#include "liteui/layout/view.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +7,10 @@
 #include <limits>
 #include <memory>
 #include <vector>
+#include "liteui/core/dynamic.hpp"
+#include "liteui/core/events.hpp"
+#include "liteui/core/input.hpp"
+#include "liteui/layout/view.hpp"
 
 // ---------------------------------------------------------------------------
 // liteui_pointer — pointer hit-testing and event routing, with no window,
@@ -63,7 +63,7 @@ inline bool containsPoint(const View &v, float px, float py) {
 // the clip of its scrollable ancestors, so absolutes scrolled out of
 // view are neither painted nor hit-tested.
 void collectAbsolutes(const View &v, std::vector<AbsoluteEntry> &out,
-                      ClipRect clip = ClipRect{});
+                             ClipRect clip = ClipRect{});
 
 // Sorts absolute entries by zIndex ascending, document order breaking ties.
 void sortAbsolutes(std::vector<AbsoluteEntry> &absolutes);
@@ -182,16 +182,15 @@ public:
 
   // Refreshes every view's hover flag from the pointer position (clip-aware,
   // so a view scrolled out of view is never hovered) and fires
-  // onPointerEnter/Leave. Returns whether any flag flipped. *needPoll is set
-  // when a handler may have changed app state, so the caller should
-  // pollAndRelayout(). Call it for the mouse and for a hovering pen; a finger
-  // has no hover.
+  // onPointerEnter/Leave. Returns whether any flag flipped. *needPoll is set when a handler may have changed app
+  // state, so the caller should pollAndRelayout(). Call it for the mouse and
+  // for a hovering pen; a finger has no hover.
   bool hover(PointerEvent e, bool *needPoll);
 
   // The deepest enabled view under window (x, y) that has an onDrop handler,
   // or null. Dropping is not a pointer press, so this never touches pointer
   // state.
-  View *dropTargetAt(float x, float y);
+  View * dropTargetAt(float x, float y);
   // Bumped by invalidate(): a raw View* saved before a bump may be dangling.
   uint64_t generation() const { return generation_; }
 
@@ -214,8 +213,8 @@ private:
     uint8_t held = 0;     // buttons physically held (buttonBit)
     uint8_t downMask = 0; // buttons whose press this router handled
     View *pressed[3] = {nullptr, nullptr, nullptr}; // click pairing, per button
-    View *captured = nullptr;                       // pointer-capture target
-    std::vector<View *> captureChain; // captured first, then tree ancestors
+    View *captured = nullptr;          // pointer-capture target
+    std::vector<View *> captureChain;  // captured first, then tree ancestors
     float lastX = 0, lastY = 0;
     KeyModifiers lastMods;
   };
@@ -223,11 +222,11 @@ private:
   static int idx(MouseButton b) { return static_cast<int>(b); }
 
   PointerState &mouse() { return *pointers_.front(); }
-  const PointerState *find(uint32_t id) const;
+  const PointerState * find(uint32_t id) const;
   PointerState *find(uint32_t id) {
     return const_cast<PointerState *>(std::as_const(*this).find(id));
   }
-  PointerState &stateFor(const PointerEvent &e);
+  PointerState & stateFor(const PointerEvent &e);
   void erase(uint32_t id) {
     if (id == kMousePointerId)
       return;
@@ -251,8 +250,7 @@ private:
     return resolveDynamic(v.disabled, v.computed.resolvedDisabled);
   }
 
-  // ---- Which views care about a button
-  // ---------------------------------------
+  // ---- Which views care about a button ---------------------------------------
   static bool hasClickFamily(const View &v, MouseButton b);
   // Whether v takes part in pressing `b`: it handles the down, or a click of
   // that button. Disabled views are transparent.
@@ -262,11 +260,10 @@ private:
     return (bool)v.onPointerDown || hasClickFamily(v, b);
   }
 
-  // ---- Chains
-  // ------------------------------------------------------------------ A
-  // reusable vector for building a chain without allocating per event. Handlers
-  // can re-enter (and two chains can be alive at once), so each user takes the
-  // pooled vector for its lifetime and hands it back.
+  // ---- Chains ------------------------------------------------------------------
+  // A reusable vector for building a chain without allocating per event.
+  // Handlers can re-enter (and two chains can be alive at once), so each
+  // user takes the pooled vector for its lifetime and hands it back.
   struct Scratch {
     Router &r;
     std::vector<View *> v;
@@ -346,11 +343,10 @@ private:
   }
   static bool pathTo(View &v, const View *target, std::vector<View *> &out);
 
-  // ---- Delivery
-  // ------------------------------------------------------------------ Fires
-  // `h` along `chain` (deepest first) until a handler stops the event. Returns
-  // whether any handler ran. `filter` is for capture chains, which (unlike hit
-  // chains) were not filtered for disabled views when built.
+  // ---- Delivery ------------------------------------------------------------------
+  // Fires `h` along `chain` (deepest first) until a handler stops the event.
+  // Returns whether any handler ran. `filter` is for capture chains, which
+  // (unlike hit chains) were not filtered for disabled views when built.
   bool bubble(const std::vector<View *> &chain, PointerEvent e,
               PointerHandler View::*h, uint64_t gen, bool filter);
 
@@ -368,8 +364,7 @@ private:
   // Delivers onPointerCancel to the capture chain and drops the capture.
   void cancelCapture(PointerState &st);
 
-  // ---- Hover
-  // ---------------------------------------------------------------------
+  // ---- Hover ---------------------------------------------------------------------
   static void fireBoundary(View &v, PointerHandler View::*h,
                            const PointerEvent &proto, bool *needPoll);
 
@@ -380,8 +375,7 @@ private:
   static bool updateHover(View &v, const PointerEvent &p, ClipRect clip,
                           bool *needPoll);
 
-  // ---- State
-  // -----------------------------------------------------------------------
+  // ---- State -----------------------------------------------------------------------
   // Bumped by invalidate(); a dispatch that sees it change mid-flight stops
   // touching its (possibly dangling) chain.
   uint64_t generation_ = 0;

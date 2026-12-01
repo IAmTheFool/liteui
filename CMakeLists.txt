@@ -240,6 +240,30 @@ add_library(liteui_modules OBJECT
     src/core/drop.cpp
     src/core/wheel.cpp
 )
+# Leaf platform subsystems: file dialogs, text backend, ...
+target_sources(liteui_modules PRIVATE
+    src/dialogs/file_dialog.cpp
+    src/image/codec_common.cpp
+    src/clipboard/clipboard_common.cpp
+)
+if(WIN32)
+    target_sources(liteui_modules PRIVATE
+        src/platform/win32_common.cpp
+        src/platform/win32_drop_target.cpp
+        src/dialogs/filepicker_win32.cpp
+        src/text/text_dwrite.cpp
+        src/image/codec_wic.cpp
+        src/clipboard/clipboard_win32.cpp
+    )
+else()
+    target_sources(liteui_modules PRIVATE
+        src/dialogs/filepicker_linux.cpp
+        src/text/text_pango.cpp
+        src/image/codec_png_jpeg.cpp
+        src/clipboard/clipboard_tools_linux.cpp
+        src/clipboard/clipboard_wayland.cpp
+    )
+endif()
 target_include_directories(liteui_modules PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -315,7 +339,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         include(LiteuiTests)
         liteui_prepare_sanitizers()
 
-        # Transitional : the core test executable
+        # Transitional: the core test executable
         # compiles src/liteui_impl.cpp itself so it can reach the internals the
         # public headers don't declare. It links this instead of liteui::liteui.
         add_library(liteui_internal INTERFACE)

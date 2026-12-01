@@ -1,14 +1,14 @@
 #pragma once
 
-#include "core/pointer_router.hpp"
-#include "liteui/core/events.hpp"
-#include "liteui/core/input.hpp"
-#include "liteui/layout/view.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
+#include "liteui/core/events.hpp"
+#include "liteui/core/input.hpp"
+#include "liteui/layout/view.hpp"
+#include "core/pointer_router.hpp"
 
 // File / text drop: what the platform backends call into (Hooks), the
 // portable payload parsers, and the Dispatcher that turns hooks into View
@@ -40,8 +40,7 @@ bool startsWithNoCase(const std::string &s, const char *prefix);
 // one with an embedded NUL is dropped. Every other URI is appended to `other`
 // (when given), verbatim.
 std::vector<std::string>
-parseUriList(const std::string &data,
-             std::vector<std::string> *other = nullptr);
+parseUriList(const std::string &data, std::vector<std::string> *other = nullptr);
 
 // UTF-16 (LE) code units -> UTF-8. A lone surrogate becomes U+FFFD.
 std::string utf16ToUtf8(const char16_t *u, size_t n);

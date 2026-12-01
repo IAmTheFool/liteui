@@ -1,21 +1,22 @@
 // src/core/layout.cpp
-
+//
+// Flexbox layout.
 
 #include "core/layout.hpp"
-#include "liteui/core/dynamic.hpp"
-#include "liteui/layout/style.hpp"
-#include "liteui/layout/view.hpp"
-#include "text/text_backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <vector>
+#include "liteui/core/dynamic.hpp"
+#include "liteui/layout/style.hpp"
+#include "liteui/layout/view.hpp"
+#include "text/text_backend.hpp"
 
 namespace liteui_layout {
 
 float resolveAxis(const Size &s, float available, bool definite,
-                  float fitValue) {
+                         float fitValue) {
   switch (s.kind) {
   case Size::Kind::Fixed:
     return s.value;
@@ -37,8 +38,8 @@ bool axisScrollbarVisible(Overflow ov, float content, float viewport) {
   return false; // Visible, Hidden
 }
 
-Natural measureNatural(View &node, float availW, float availH, bool wDefinite,
-                       bool hDefinite) {
+Natural measureNatural(View &node, float availW, float availH,
+                              bool wDefinite, bool hDefinite) {
   const Size &styleWidth =
       resolveDynamic(node.style.width, node.computed.resolvedWidth);
   const Size &styleHeight =

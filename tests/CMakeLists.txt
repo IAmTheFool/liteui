@@ -4,7 +4,7 @@
 # Included from the top-level CMakeLists when LITEUI_BUILD_TESTS is ON, after
 # Catch2 has been found / fetched (in the root) and cmake/LiteuiTests.cmake is
 # loaded (it provides liteui_add_test and the sanitizer setup).
-
+#
 # The .inc case files and the helper are listed only so they show up in the
 # IDE project tree; the compiler finds them through #include and tracks them
 # as dependencies either way.
