@@ -174,9 +174,10 @@ struct DecodeOptions {
 std::optional<ImageBuffer> decodeFileBuffer(const std::string &path,
                                             std::string *errorOut = nullptr,
                                             const DecodeOptions &options = {});
-std::optional<ImageBuffer> decodeMemoryBuffer(const uint8_t *data, size_t size,
-                                              std::string *errorOut = nullptr,
-                                              const DecodeOptions &options = {});
+std::optional<ImageBuffer>
+decodeMemoryBuffer(const uint8_t *data, size_t size,
+                   std::string *errorOut = nullptr,
+                   const DecodeOptions &options = {});
 
 // Decodes into memory the CALLER owns, so a picture is never held twice (a
 // decodeFileBuffer result copied into a CanvasImage or another container
@@ -191,13 +192,14 @@ std::optional<ImageBuffer> decodeMemoryBuffer(const uint8_t *data, size_t size,
 // options.to8bit is false. If the decode fails after alloc was called, the
 // memory is left half written. alloc is not called for a file that is refused
 // up front (truncated, bad CRC, unknown format).
-using ImageAllocFn =
-    std::function<std::byte *(uint32_t width, uint32_t height, PixelFormat format)>;
+using ImageAllocFn = std::function<std::byte *(uint32_t width, uint32_t height,
+                                               PixelFormat format)>;
 bool decodeFileInto(const std::string &path, const ImageAllocFn &alloc,
                     std::string *errorOut = nullptr,
                     const DecodeOptions &options = {});
 bool decodeMemoryInto(const uint8_t *data, size_t size,
-                      const ImageAllocFn &alloc, std::string *errorOut = nullptr,
+                      const ImageAllocFn &alloc,
+                      std::string *errorOut = nullptr,
                       const DecodeOptions &options = {});
 
 // CRC-32 as PNG and zlib use it (polynomial 0xEDB88320), e.g. for a chunk you

@@ -26,7 +26,8 @@
 #       Catch2 test case, named `liteui_<name>.<case>`.
 #         LITEUI       link liteui::liteui (the test needs the library)
 #         LITEUI_INTERNAL  the test compiles src/liteui_impl.cpp itself: link
-#                      liteui_internal (platform libs + include paths), not the library
+#                      liteui_internal (platform libs + include paths) and the
+#                      liteui_modules objects, not the library
 #         THREADS      link the platform thread library
 #         NO_SANITIZE  never sanitize this one (float-exact tests, ...)
 #         LABEL        CTest label, so `ctest -L <label>` selects it
@@ -133,7 +134,9 @@ function(liteui_add_test name)
         target_link_libraries(${tgt} PRIVATE liteui::liteui)
     endif()
     if(A_LITEUI_INTERNAL)
-        target_link_libraries(${tgt} PRIVATE liteui_internal)
+        # liteui_modules is an OBJECT library: its objects are only linked when
+        # it is a DIRECT dependency, not through liteui_internal.
+        target_link_libraries(${tgt} PRIVATE liteui_internal liteui_modules)
     endif()
     if(A_THREADS)
         target_link_libraries(${tgt} PRIVATE Threads::Threads)

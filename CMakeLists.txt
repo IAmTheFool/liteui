@@ -229,12 +229,30 @@ endif()
 # ------------------------------------------------------------------------
 # The library itself.
 # ------------------------------------------------------------------------
+# Platform-independent modules, split out of liteui_impl.cpp. An
+# OBJECT library so the same object files go into liteui and into the unit
+# tests (which still compile liteui_impl.cpp themselves, see below).
+add_library(liteui_modules OBJECT
+    src/svg/xml.cpp
+    src/svg/svg.cpp
+    src/core/layout.cpp
+    src/core/pointer_router.cpp
+    src/core/drop.cpp
+    src/core/wheel.cpp
+)
+target_include_directories(liteui_modules PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(liteui_modules PRIVATE liteui_platform)
+
 add_library(liteui STATIC
     src/liteui_impl.cpp
 )
 add_library(liteui::liteui ALIAS liteui)
 
 target_include_directories(liteui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(liteui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(liteui PRIVATE liteui_modules)
 target_compile_features(liteui PUBLIC cxx_std_23)
 if(MSVC)
     target_compile_options(liteui PUBLIC /utf-8)

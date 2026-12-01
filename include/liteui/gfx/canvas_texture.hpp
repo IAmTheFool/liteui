@@ -29,14 +29,15 @@ enum class TextureAlpha : uint8_t {
 // (compare drawImage(), whose one-slot cache is keyed on the pixel buffer's
 // address and cannot see in-place edits).
 //
-// THREAD SAFE. A CanvasTexture is a plain CPU object: it can be created, updated
-// and destroyed on ANY thread, before a window exists, and one CanvasTexture can be
-// drawn in several canvases or windows. It keeps a premultiplied RGBA8 copy of
-// its pixels (4 bytes per pixel of CPU memory, on top of the GPU copy), which
-// is what makes it safe off the UI thread and lets a lost GPU device or
-// context be recovered without any help from the app. The GPU copy is created
-// lazily the first time the texture is drawn, and brought up to date with
-// ONLY the rectangles changed since then (glTexSubImage2D / CopyFromMemory).
+// THREAD SAFE. A CanvasTexture is a plain CPU object: it can be created,
+// updated and destroyed on ANY thread, before a window exists, and one
+// CanvasTexture can be drawn in several canvases or windows. It keeps a
+// premultiplied RGBA8 copy of its pixels (4 bytes per pixel of CPU memory, on
+// top of the GPU copy), which is what makes it safe off the UI thread and lets
+// a lost GPU device or context be recovered without any help from the app. The
+// GPU copy is created lazily the first time the texture is drawn, and brought
+// up to date with ONLY the rectangles changed since then (glTexSubImage2D /
+// CopyFromMemory).
 //
 //   auto tex = std::make_shared<CanvasTexture>(4096, 4096);
 //   tex->setNotify([&ui] { ui.wake(); });            // optional
@@ -70,20 +71,22 @@ public:
   };
   // What a consumer (a window's GPU cache) must apply to catch up.
   struct Delta {
-    bool full = false;      // patches holds one patch covering the whole texture
-    uint64_t version = 0;   // pass back as `since` on the next collect()
+    bool full = false;    // patches holds one patch covering the whole texture
+    uint64_t version = 0; // pass back as `since` on the next collect()
     std::vector<Patch> patches;
   };
 
   // Largest pixel buffer a CanvasTexture will allocate (the CPU copy).
   static constexpr size_t kMaxBytes = size_t(1) << 31;
 
-  CanvasTexture(int width, int height, PixelFormat format = PixelFormat::RGBA8_UNORM,
-          TextureAlpha alpha = TextureAlpha::Straight)
-      : id_(nextId_.fetch_add(1, std::memory_order_relaxed) + 1), format_(format),
-        alpha_(alpha) {
+  CanvasTexture(int width, int height,
+                PixelFormat format = PixelFormat::RGBA8_UNORM,
+                TextureAlpha alpha = TextureAlpha::Straight)
+      : id_(nextId_.fetch_add(1, std::memory_order_relaxed) + 1),
+        format_(format), alpha_(alpha) {
     if (width > 0 && height > 0 && format == PixelFormat::RGBA8_UNORM &&
-        static_cast<size_t>(width) <= kMaxBytes / 4 / static_cast<size_t>(height)) {
+        static_cast<size_t>(width) <=
+            kMaxBytes / 4 / static_cast<size_t>(height)) {
       w_ = width;
       h_ = height;
       px_.assign(static_cast<size_t>(w_) * h_ * 4, 0); // transparent black
@@ -140,7 +143,8 @@ public:
   // invalid arguments (invalid texture, null data, negative size, short
   // stride); a rectangle entirely outside the texture returns true and
   // changes nothing. Safe to call from any thread, concurrently.
-  bool update(int x, int y, int w, int h, const void *data, size_t strideBytes) {
+  bool update(int x, int y, int w, int h, const void *data,
+              size_t strideBytes) {
     if (src_ || !valid() || !data || w < 0 || h < 0)
       return false; // a wrapped texture is immutable
     if (w == 0 || h == 0)
@@ -292,7 +296,9 @@ public:
   }
   // Total number of Textures destroyed so far (all threads). A GPU cache
   // compares it with its last value to know when to look for dead entries.
-  static uint64_t deathCount() { return deaths_.load(std::memory_order_relaxed); }
+  static uint64_t deathCount() {
+    return deaths_.load(std::memory_order_relaxed);
+  }
 
 private:
   using Rect = liteui_canvas_damage::DeviceRect;
@@ -363,17 +369,18 @@ private:
   const TextureAlpha alpha_;
   std::shared_ptr<const CanvasImage> src_; // set by wrap(): the shared pixels
   mutable std::mutex m_;
-  std::vector<uint8_t> px_; // premultiplied RGBA8, w_ * h_ * 4 (empty if wrapped)
-  uint64_t version_ = 1;    // 0 is reserved for "consumer has seen nothing"
+  std::vector<uint8_t>
+      px_;               // premultiplied RGBA8, w_ * h_ * 4 (empty if wrapped)
+  uint64_t version_ = 1; // 0 is reserved for "consumer has seen nothing"
   std::vector<Change> log_;
   std::function<void()> notify_;
 };
 
 namespace liteui_texture {
 // One window's GPU-side mirror of the Textures it has drawn: a GPU handle per
-// CanvasTexture plus the version it holds. The backends (GL, Direct2D, the GL test
-// mock) supply only "create from the full pixels" and "apply one patch"; the
-// bookkeeping lives here, where it can be tested without a GPU. NOT thread
+// CanvasTexture plus the version it holds. The backends (GL, Direct2D, the GL
+// test mock) supply only "create from the full pixels" and "apply one patch";
+// the bookkeeping lives here, where it can be tested without a GPU. NOT thread
 // safe: use it from the UI thread only.
 template <class Handle> class TextureTable {
 public:
@@ -384,12 +391,13 @@ public:
   };
   // Returns the entry for `t`, created or brought up to date first; nullptr
   // when `t` is invalid or create() fails (nothing is stored, so the next
-  // call retries). create(const CanvasTexture&, const CanvasTexture::Patch& full, Handle&)
+  // call retries). create(const CanvasTexture&, const CanvasTexture::Patch&
+  // full, Handle&)
   // -> bool; apply(Handle&, const CanvasTexture::Patch&). *changed is set when
   // anything was uploaded.
   template <class Create, class Apply>
-  Entry *sync(const std::shared_ptr<CanvasTexture> &t, Create &&create, Apply &&apply,
-              bool *changed = nullptr) {
+  Entry *sync(const std::shared_ptr<CanvasTexture> &t, Create &&create,
+              Apply &&apply, bool *changed = nullptr) {
     if (changed)
       *changed = false;
     if (!t || !t->valid())
@@ -421,8 +429,8 @@ public:
     return &e;
   }
   // Drops the entries whose CanvasTexture has been destroyed, calling
-  // destroy(Handle&) on each. Does nothing unless some CanvasTexture died since the
-  // last call, so it is cheap to call on every draw.
+  // destroy(Handle&) on each. Does nothing unless some CanvasTexture died since
+  // the last call, so it is cheap to call on every draw.
   template <class Destroy> void sweep(Destroy &&destroy) {
     const uint64_t deaths = CanvasTexture::deathCount();
     if (deaths == lastDeaths_)
@@ -439,7 +447,8 @@ public:
   }
   // Drops every entry (device or context loss; or shutdown, with a destroy
   // that really frees). On loss pass a destroy that does nothing: the GPU
-  // objects are already gone, and the next draw rebuilds them from the CPU copy.
+  // objects are already gone, and the next draw rebuilds them from the CPU
+  // copy.
   template <class Destroy> void clear(Destroy &&destroy) {
     for (auto &kv : map_)
       destroy(kv.second.handle);

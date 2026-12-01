@@ -25,8 +25,8 @@
 // CanvasContext's public methods are declared below. The platform backends
 // (CanvasContextImpl, inside the compiled library, one per
 // #if defined(_WIN32) branch) wrap either an ID2D1RenderTarget or the OpenGL ES
-// renderer directly rather than going through a virtual interface — consistent with
-// this file's "no vtable" design. Both backends implement the exact same
+// renderer directly rather than going through a virtual interface — consistent
+// with this file's "no vtable" design. Both backends implement the exact same
 // public method surface, so app code that only calls CanvasContext's public
 // API compiles unchanged on either platform.
 //
@@ -153,18 +153,20 @@ public:
   void putImageData(const CanvasImage &img, float dx, float dy);
 
   // ---- App-owned textures (see CanvasTexture) ----
-  // Like drawImage(), but the source is a CanvasTexture the app updates in place:
-  // only the rectangles changed since the last draw are uploaded, and the
-  // current pixels are always what is drawn. The source rectangle
-  // (sx, sy, sw, sh) is in texture pixels and crops, the destination in
-  // logical units; transform, clip, globalAlpha, the composite operation and
+  // Like drawImage(), but the source is a CanvasTexture the app updates in
+  // place: only the rectangles changed since the last draw are uploaded, and
+  // the current pixels are always what is drawn. The source rectangle (sx, sy,
+  // sw, sh) is in texture pixels and crops, the destination in logical units;
+  // transform, clip, globalAlpha, the composite operation and
   // setImageSampling() all apply. A null, invalid or too-large texture draws
   // nothing.
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx, float dy);
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx, float dy,
-                   float dw, float dh);
-  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float sx, float sy,
-                   float sw, float sh, float dx, float dy, float dw, float dh);
+  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
+                   float dy);
+  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float dx,
+                   float dy, float dw, float dh);
+  void drawTexture(const std::shared_ptr<CanvasTexture> &tex, float sx,
+                   float sy, float sw, float sh, float dx, float dy, float dw,
+                   float dh);
 
   // ---- Partial redraw (see Canvas::damage) ----
   // True when this onPaint call must repaint the WHOLE canvas: the first
