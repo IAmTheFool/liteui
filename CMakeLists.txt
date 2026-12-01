@@ -245,6 +245,7 @@ target_sources(liteui_modules PRIVATE
     src/dialogs/file_dialog.cpp
     src/image/codec_common.cpp
     src/clipboard/clipboard_common.cpp
+    src/canvas/canvas_context.cpp
 )
 if(WIN32)
     target_sources(liteui_modules PRIVATE
@@ -254,6 +255,7 @@ if(WIN32)
         src/text/text_dwrite.cpp
         src/image/codec_wic.cpp
         src/clipboard/clipboard_win32.cpp
+        src/canvas/d2d/canvas_d2d.cpp
     )
 else()
     target_sources(liteui_modules PRIVATE
@@ -262,6 +264,9 @@ else()
         src/image/codec_png_jpeg.cpp
         src/clipboard/clipboard_tools_linux.cpp
         src/clipboard/clipboard_wayland.cpp
+        src/canvas/gl/gl_text.cpp
+        src/canvas/gl/gl_renderer.cpp
+        src/canvas/gl/gl_canvas_context.cpp
     )
 endif()
 target_include_directories(liteui_modules PRIVATE

@@ -2,7 +2,7 @@
 // this folder for why every test lives in one TU: the internals under test
 // (liteui_xml, liteui_svg, liteui_layout, ...) are not part of the public
 // headers, so for now this TU #includes src/liteui_impl.cpp itself instead of
-// linking the liteui library (which would define every symbol twice). 
+// linking the liteui library (which would define every symbol twice).
 //
 // To add a test file: create cases/<name>.inc and add an #include below.
 

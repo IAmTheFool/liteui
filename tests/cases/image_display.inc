@@ -3,7 +3,6 @@
 
 #include <limits>
 #include <array>
-
 using liteui_image::makeDisplayImage;
 
 namespace {
