@@ -73,7 +73,7 @@ jobs:
           # every one of them exists.
           tar -tzf "dist/liteui-${VERSION}.tar.gz" > dist/contents.txt
           for f in LICENSE README.md CMakeLists.txt CMakePresets.json \
-                   include/liteui/liteui.hpp src/liteui_impl.cpp \
+                   include/liteui/liteui.hpp src/window/window.cpp \
                    cmake/LiteuiTests.cmake tests/CMakeLists.txt \
                    platform/wayland-protocols/xdg-shell-protocol.c \
                    platform/wayland-protocols/xdg-shell-client-protocol.h \

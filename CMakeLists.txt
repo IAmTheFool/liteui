@@ -23,6 +23,12 @@ endif()
 # liteui_platform target and linked PRIVATE. The public headers never include
 # platform SDK headers.
 #
+# The implementation is split by subsystem: svg/, core/ (layout, pointer
+# router, drop), widgets/, text/, dialogs/, image/, clipboard/, canvas/,
+# window/ (LiteUIImpl: shared logic plus win32/ and wayland/ backends) and
+# platform/ (shared platform headers). Platform-specific sources are listed
+# under if(WIN32) / else() below.
+#
 # This variant VENDORS the generated xdg-shell / xdg-decoration protocol
 # bindings under platform/wayland-protocols/ (checked into git). A
 # consumer building on Linux therefore only needs the runtime libraries
@@ -62,7 +68,7 @@ endif()
 # Everything that compiles the implementation needs: the platform libraries,
 # the vendored Wayland bindings, C++23 and UTF-8 source encoding. Internal.
 # liteui links it PRIVATE; so does liteui_internal, which the unit tests use to
-# compile the implementation themselves (see tests/CMakeLists.txt).
+# include the library's private headers (see tests/CMakeLists.txt).
 add_library(liteui_platform INTERFACE)
 target_compile_features(liteui_platform INTERFACE cxx_std_23)
 
@@ -229,26 +235,32 @@ endif()
 # ------------------------------------------------------------------------
 # The library itself.
 # ------------------------------------------------------------------------
-# Platform-independent modules, split out of liteui_impl.cpp. An
-# OBJECT library so the same object files go into liteui and into the unit
-# tests (which still compile liteui_impl.cpp themselves, see below).
-add_library(liteui_modules OBJECT
-    src/svg/xml.cpp
-    src/svg/svg.cpp
+add_library(liteui STATIC
+    # window: the public LiteUI class and the platform-independent LiteUIImpl
+    src/window/window.cpp
+    src/window/window_core.cpp
+    # widgets -> View
+    src/widgets/to_view.cpp
+    src/widgets/text_input.cpp
+    src/widgets/image.cpp
+    src/widgets/svg_widget.cpp
+    # platform-independent modules
     src/core/layout.cpp
     src/core/pointer_router.cpp
     src/core/drop.cpp
     src/core/wheel.cpp
-)
-# Leaf platform subsystems: file dialogs, text backend, ...
-target_sources(liteui_modules PRIVATE
+    src/svg/xml.cpp
+    src/svg/svg.cpp
+    # leaf subsystems (the platform-independent halves)
     src/dialogs/file_dialog.cpp
     src/image/codec_common.cpp
     src/clipboard/clipboard_common.cpp
     src/canvas/canvas_context.cpp
 )
+add_library(liteui::liteui ALIAS liteui)
+
 if(WIN32)
-    target_sources(liteui_modules PRIVATE
+    target_sources(liteui PRIVATE
         src/platform/win32_common.cpp
         src/platform/win32_drop_target.cpp
         src/dialogs/filepicker_win32.cpp
@@ -256,9 +268,14 @@ if(WIN32)
         src/image/codec_wic.cpp
         src/clipboard/clipboard_win32.cpp
         src/canvas/d2d/canvas_d2d.cpp
+        src/window/win32/window_win32.cpp
+        src/window/win32/win32_gpu.cpp
+        src/window/win32/win32_pointer.cpp
+        src/window/win32/win32_paint.cpp
     )
 else()
-    target_sources(liteui_modules PRIVATE
+    target_sources(liteui PRIVATE
+        src/platform/wayland/keymap.cpp
         src/dialogs/filepicker_linux.cpp
         src/text/text_pango.cpp
         src/image/codec_png_jpeg.cpp
@@ -267,21 +284,14 @@ else()
         src/canvas/gl/gl_text.cpp
         src/canvas/gl/gl_renderer.cpp
         src/canvas/gl/gl_canvas_context.cpp
+        src/window/wayland/window_wayland.cpp
+        src/window/wayland/wayland_input.cpp
+        src/window/wayland/wayland_egl.cpp
     )
 endif()
-target_include_directories(liteui_modules PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(liteui_modules PRIVATE liteui_platform)
-
-add_library(liteui STATIC
-    src/liteui_impl.cpp
-)
-add_library(liteui::liteui ALIAS liteui)
 
 target_include_directories(liteui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(liteui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(liteui PRIVATE liteui_modules)
 target_compile_features(liteui PUBLIC cxx_std_23)
 if(MSVC)
     target_compile_options(liteui PUBLIC /utf-8)
@@ -344,9 +354,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         include(LiteuiTests)
         liteui_prepare_sanitizers()
 
-        # Transitional: the core test executable
-        # compiles src/liteui_impl.cpp itself so it can reach the internals the
-        # public headers don't declare. It links this instead of liteui::liteui.
+        # What a test needs to include the library's PRIVATE headers (src/):
+        # the include paths plus the platform headers they pull in. Link it
+        # next to liteui::liteui (see liteui_add_test's LITEUI_INTERNAL).
         add_library(liteui_internal INTERFACE)
         target_link_libraries(liteui_internal INTERFACE liteui_platform)
         target_include_directories(liteui_internal INTERFACE

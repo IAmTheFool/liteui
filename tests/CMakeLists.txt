@@ -5,6 +5,18 @@
 # Catch2 has been found / fetched (in the root) and cmake/LiteuiTests.cmake is
 # loaded (it provides liteui_add_test and the sanitizer setup).
 #
+# The tests link the liteui library and also include its PRIVATE headers
+# (src/) to reach the internals under test (liteui_xml, liteui_svg,
+# liteui_layout, the clipboard and GL canvas internals, ...). That is what
+# LITEUI_INTERNAL below means: liteui::liteui plus liteui_internal (the
+# include paths for include/liteui/ and src/, cxx_std_23, and the platform
+# headers the private headers pull in, e.g. the vendored xdg-shell client
+# headers on Linux). Every test lives in ONE translation unit
+# (liteui_tests.cpp) that #includes every case file.
+#
+# CTest names: liteui_core.<Catch2 test case>
+# ------------------------------------------------------------------------
+
 # The .inc case files and the helper are listed only so they show up in the
 # IDE project tree; the compiler finds them through #include and tracks them
 # as dependencies either way.

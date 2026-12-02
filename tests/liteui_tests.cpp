@@ -1,27 +1,45 @@
 // The single translation unit of the test executable. See CMakeLists.txt in
-// this folder for why every test lives in one TU: the internals under test
-// (liteui_xml, liteui_svg, liteui_layout, ...) are not part of the public
-// headers, so for now this TU #includes src/liteui_impl.cpp itself instead of
-// linking the liteui library (which would define every symbol twice).
+// this folder: every test lives in this one TU, linked against the liteui
+// library. The internals under test (liteui_xml, liteui_svg, liteui_layout,
+// the clipboard and GL canvas internals, ...) are not part of the public
+// headers; the tests reach them through the library's private headers (src/).
 //
 // To add a test file: create cases/<name>.inc and add an #include below.
 
 #include <liteui/liteui.hpp>
 
-// Internals under test: private headers of the modules that are already their
-// own sources (linked in through liteui_internal), ...
+// The library's private headers (the include path is added by liteui_internal).
+#include "canvas/canvas_impl.hpp"
 #include "clipboard/clipboard_internal.hpp"
 #include "core/drop.hpp"
-#include "image/codec_internal.hpp"
 #include "core/layout.hpp"
 #include "core/pointer_router.hpp"
 #include "core/wheel.hpp"
+#include "image/codec_internal.hpp"
 #include "svg/svg.hpp"
 #include "svg/xml.hpp"
 #include "text/text_backend.hpp"
+#include "text/text_platform.hpp"
+#if !defined(_WIN32)
+#include "platform/wayland/keymap.hpp"
+#endif
 
-// ... and the rest of the implementation, still compiled into this TU.
-#include "liteui_impl.cpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <variant>
+#include <vector>
 
 #include "test_helpers.hpp"
 #include "clipboard_helpers.hpp"

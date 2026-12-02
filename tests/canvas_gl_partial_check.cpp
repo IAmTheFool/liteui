@@ -65,9 +65,9 @@
 #include <iterator>
 #define private public
 #include <liteui/liteui.hpp>
-// Build note: also compile and link src/svg/*.cpp and src/core/*.cpp (the
-// modules split out of liteui_impl.cpp), with -Iinclude -Isrc.
-#include "../src/liteui_impl.cpp"
+// Build note: compile this file with -Iinclude -Isrc and link the liteui
+// library (plus its platform libraries).
+#include "canvas/canvas_impl.hpp"
 #undef private
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
