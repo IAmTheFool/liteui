@@ -1,6 +1,6 @@
 # API reference
 
-Everything LiteUI exposes lives in `liteui.hpp`, in the **global namespace**, plus three public helper namespaces: `liteui_clipboard`, `liteui_image` and `liteui_text`. Other namespaces you may see in the header (`liteui_layout`, `liteui_svg`, `liteui_xml`, `liteui_pointer`, `liteui_filepicker`, `liteui_canvas_gl`, `liteui_prof`) are implementation details and not part of the API. This page documents version **0.5** (`LITEUI_VERSION_MAJOR` / `LITEUI_VERSION_MINOR`) and is the reference for the public types and functions. For concepts and behavior, see the guides: [LAYOUT.md](LAYOUT.md), [CANVAS.md](CANVAS.md) and [BUILDING.md](BUILDING.md).
+Everything LiteUI exposes lives in the public headers under `include/liteui/` (include the umbrella, `<liteui/liteui.hpp>`), in the **global namespace**, plus three public helper namespaces: `liteui_clipboard`, `liteui_image` and `liteui_text`. Other namespaces you may see in the sources (`liteui_layout`, `liteui_svg`, `liteui_xml`, `liteui_pointer`, `liteui_filepicker`, `liteui_canvas_gl`, `liteui_prof`) live in the library's private headers under `src/` and are not part of the API. This page documents version **0.10** (`LITEUI_VERSION_MAJOR` / `LITEUI_VERSION_MINOR`) and is the reference for the public types and functions. For concepts and behavior, see the guides: [LAYOUT.md](LAYOUT.md), [CANVAS.md](CANVAS.md) and [BUILDING.md](BUILDING.md).
 
 - [Conventions](#conventions)
 - [Value types](#value-types)
@@ -20,9 +20,9 @@ Everything LiteUI exposes lives in `liteui.hpp`, in the **global namespace**, pl
 
 ## Conventions
 
-- **One implementation per program.** Include `liteui.hpp` anywhere; define `LITEUI_IMPLEMENTATION` before including it in **exactly one** `.cpp` of each executable (see [BUILDING.md](BUILDING.md#rule-1-one-implementation-per-program)).
+- **A compiled library.** Include `<liteui/liteui.hpp>` (or an individual header such as `<liteui/layout/view.hpp>`) anywhere and link `liteui::liteui`. The public headers never include platform SDK headers (see [BUILDING.md](BUILDING.md#using-liteui-in-your-own-project)).
 - **C++23.** The CMake target sets `cxx_std_23`.
-- **Version macros.** `LITEUI_VERSION_MAJOR` (0) and `LITEUI_VERSION_MINOR` (5) are defined by the header, so you can `#if` on them.
+- **Version macros.** `LITEUI_VERSION_MAJOR` (0) and `LITEUI_VERSION_MINOR` (10) are defined by `liteui/version.hpp`, so you can `#if` on them.
 - **Trees are copied.** `View::addChild` and `LiteUI::setRoot` take their argument **by value**. Build children completely first; later changes to your local `View` do not affect the copy that was added. Keep any state your callbacks capture alive while the window runs.
 - **UI thread only**, except `LiteUI::wake()`, which is safe from any thread.
 - **Units** are pixels, angles are radians, and colors are 8-bit per channel.
@@ -903,26 +903,30 @@ liteui_image::encodeJpeg("out.jpg", out8, 92, &err);
 
 | Macro | Where | Effect |
 |---|---|---|
-| `LITEUI_IMPLEMENTATION` | Exactly one `.cpp` per executable, before `#include "liteui.hpp"` | Compiles the platform backend into that translation unit. |
 | `LITEUI_PROFILE` | Define for the implementation translation unit (CMake: `-DLITEUI_PROFILE=ON`) | Prints per-second frame timing to `stderr`. Compiles to nothing when undefined. |
 | `LITEUI_CANVAS_GL` | Linux, implementation translation unit (CMake: on by default, `-DLITEUI_CANVAS_GL=OFF` to disable) | Renders `Canvas` nodes with the OpenGL ES 3.0 backend (GPU). Without it the previous Cairo backend is used. Ignored on Windows, where canvases always render on the GPU through Direct2D/Direct3D 11. |
-| `LITEUI_VERSION_MAJOR`, `LITEUI_VERSION_MINOR` | Defined by the header | Library version (currently 0.5). |
+| `LITEUI_VERSION_MAJOR`, `LITEUI_VERSION_MINOR` | Defined by `liteui/version.hpp` | Library version (currently 0.10). |
 
 The backend is chosen by `#if defined(_WIN32)` (Direct2D) versus everything else (Wayland). See [BUILDING.md](BUILDING.md) for libraries and flags.
 
 ### CMake targets and options
 
-`liteui` is a **header-only `INTERFACE` library**, aliased as `liteui::liteui`. Because the implementation is compiled inside your executable, everything it needs (include path, `cxx_std_23`, the platform libraries, `LITEUI_PROFILE` and `LITEUI_CANVAS_GL`) propagates to whatever links it:
+`liteui` is a **static library**, aliased as `liteui::liteui`. Linking it supplies everything the backend needs: the include path, `cxx_std_23` (and `/utf-8` on MSVC) and the platform libraries. The platform libraries are private to the library, so your own code compiles without their include paths:
 
 ```cmake
 add_subdirectory(path/to/liteui)               # or FetchContent
 target_link_libraries(app PRIVATE liteui::liteui)
 ```
 
+An installed copy works the same way through `find_package(liteui REQUIRED)`; see [BUILDING.md](BUILDING.md#using-liteui-in-your-own-project). The options below are set when LiteUI is configured and apply to the library itself.
+
 | Option | Default | Effect |
 |---|---|---|
 | `LITEUI_PROFILE` | `OFF` | Defines `LITEUI_PROFILE` for consumers (frame timing on `stderr`). |
 | `LITEUI_CANVAS_GL` | `ON` | Linux only: OpenGL ES 3.0 canvas backend (needs an EGL driver with GLES 3.0 and the GLESv2 headers). |
+| `LITEUI_INSTALL` | `ON` top-level, `OFF` as a subproject | Install rules and the `liteui` CMake package (`find_package(liteui)`). |
+| `LITEUI_NO_DPI_AWARENESS` | `OFF` | Windows: do not make the process DPI aware (the application manages it). |
+| `LITEUI_NO_PNG_SCALE16` | `OFF` | Linux: do not use libpng's 16-to-8-bit scaling (`png_set_scale_16`). |
 | `LITEUI_BUILD_TESTS` | `ON` | Top-level builds only: fetches or finds Catch2 v3 and builds `tests/`. |
 | `LITEUI_SANITIZE` | `OFF` | Builds the tests with AddressSanitizer (plus UBSan on GCC/Clang). |
 | `LITEUI_BUILD_EXAMPLES` | `ON` | Top-level builds only: builds `examples/`. |

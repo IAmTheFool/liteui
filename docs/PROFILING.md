@@ -1,5 +1,7 @@
 # Profiling
 
+> **Status of this page.** The profiler described here (`liteui_prof`, the `LITEUI_PROFILE` option and the `*-profile` presets) is not present in this source tree's `src/` or CMake files. The page describes the intended behaviour.
+
 LiteUI has a small built-in frame profiler. When enabled it prints, about once per second to `stderr`, how long each stage of interaction and painting took: the average, the worst case, and how many times the stage ran. When disabled it **compiles to nothing**: no timers, no branches, no overhead.
 
 - [Platform support](#platform-support)
@@ -47,11 +49,7 @@ set(LITEUI_PROFILE ON CACHE BOOL "" FORCE)
 add_subdirectory(path/to/liteui)
 ```
 
-**Without CMake**, define the macro when compiling the translation unit that defines `LITEUI_IMPLEMENTATION` (the profiler lives in the implementation section of the header):
-
-```bat
-cl /std:c++latest /EHsc /utf-8 /DLITEUI_PROFILE /I path\to\liteui main.cpp user32.lib gdi32.lib d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib
-```
+**Without CMake**, define the macro when compiling the library's own sources (the profiler lives inside the library, so defining it in your application has no effect). Add `/DLITEUI_PROFILE` (or `-DLITEUI_PROFILE`) to the library compile commands in [BUILDING.md](BUILDING.md#without-cmake).
 
 The report goes to `stderr`, so run the program from a terminal. The bundled examples are console-subsystem programs and show it directly. If you later link your own app as a GUI-subsystem executable (`WIN32_EXECUTABLE`), there is no console, so launch it with `2> profile.txt` or from a debugger that captures stderr.
 

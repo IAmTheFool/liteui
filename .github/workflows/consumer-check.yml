@@ -1,0 +1,93 @@
+name: Consumer check
+
+# Builds the library once, installs it, and builds tests/consumer (a small
+# program that uses liteui like an application does) two ways: against the
+# installed package (find_package) and against the source tree
+# (add_subdirectory). It then runs the program. This is what proves that the
+# public headers are self-contained, that the installed package carries its
+# platform dependencies, and that the static library links on its own.
+# Also callable from other workflows (release.yml uses it as a gate).
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'screenshots/**'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'screenshots/**'
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Literal group name (not github.workflow) so a call from release.yml doesn't
+# share a group with the workflows next to it and cancel them.
+concurrency:
+  group: consumer-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  consumer:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Linux / GCC",    os: ubuntu-latest,  exe: consumer }
+          - { name: "Windows / MSVC", os: windows-latest, exe: consumer.exe }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build \
+            pkg-config \
+            libwayland-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libxkbcommon-dev \
+            libpng-dev \
+            libjpeg-dev
+
+      - name: Set up MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Build and install the library
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DLITEUI_BUILD_TESTS=OFF -DLITEUI_BUILD_EXAMPLES=OFF
+          cmake --build build --parallel
+          cmake --install build --prefix "$PWD/_install"
+
+      - name: Consumer via find_package (installed package)
+        run: |
+          cmake -S tests/consumer -B build-consumer -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_PREFIX_PATH="$PWD/_install"
+          cmake --build build-consumer --parallel
+          ./build-consumer/${{ matrix.exe }}
+
+      - name: Consumer via add_subdirectory (source tree)
+        run: |
+          cmake -S tests/consumer -B build-consumer-src -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DLITEUI_SOURCE_DIR="$PWD"
+          cmake --build build-consumer-src --parallel
+          ./build-consumer-src/${{ matrix.exe }}

@@ -29,8 +29,7 @@ Treat `onPaint` as: *"rebuild my picture from the app state I close over."* (By 
 ## Quick start
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 int main()
 {

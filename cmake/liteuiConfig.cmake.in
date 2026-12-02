@@ -1,0 +1,25 @@
+@PACKAGE_INIT@
+
+# liteui is a static library; its platform dependencies must be found again
+# in the consumer's project so the imported targets named in
+# liteuiTargets.cmake exist.
+include(CMakeFindDependencyMacro)
+
+if(NOT WIN32)
+    find_dependency(PkgConfig)
+    foreach(_liteui_dep
+            "WAYLAND|wayland-client" "WAYLAND_CURSOR|wayland-cursor" "WAYLAND_EGL|wayland-egl"
+            "CAIRO|cairo" "PANGOCAIRO|pangocairo" "EGL|egl" "GLES|glesv2"
+            "XKBCOMMON|xkbcommon" "PNG|libpng" "JPEG|libjpeg")
+        string(REPLACE "|" ";" _liteui_dep "${_liteui_dep}")
+        list(GET _liteui_dep 0 _liteui_var)
+        list(GET _liteui_dep 1 _liteui_module)
+        if(NOT TARGET PkgConfig::${_liteui_var})
+            pkg_check_modules(${_liteui_var} REQUIRED IMPORTED_TARGET GLOBAL ${_liteui_module})
+        endif()
+    endforeach()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/liteuiTargets.cmake")
+
+check_required_components(liteui)

@@ -1,6 +1,6 @@
 # Building LiteUI
 
-This guide covers building the LiteUI examples and tests from a checkout, and building *your own* program against `liteui.hpp`, on Windows (MSVC) and Linux (GCC, Wayland).
+This guide covers building the LiteUI examples and tests from a checkout, and building *your own* program against the `liteui` library, on Windows (MSVC) and Linux (GCC, Wayland).
 
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
@@ -76,7 +76,7 @@ LiteUI renders through Wayland, EGL and OpenGL ES 3.0, with Cairo and Pango for 
 | `wayland-cursor` | Resize/arrow cursors |
 | `wayland-egl` | EGL window surface |
 | `egl` | EGL context |
-| `glesv2` | OpenGL ES rendering (the header includes `GLES3/gl3.h`, so the package must ship the ES 3.0 headers) |
+| `glesv2` | OpenGL ES rendering (the library sources include `GLES3/gl3.h`, so the package must ship the ES 3.0 headers) |
 | `cairo` | Text rasterization (and canvas surfaces with `LITEUI_CANVAS_GL=OFF`) |
 | `pangocairo` | Text shaping and layout |
 | `xkbcommon` | Keyboard layout and keysyms |
@@ -207,7 +207,7 @@ LiteUI uses Catch2 v3.
 
 **How Catch2 is found.** The root `CMakeLists.txt` first looks for an installed Catch2 v3 (`apt install catch2`, vcpkg, Conan, ...). If none is found, it fetches the pinned release v3.8.1 with `FetchContent`, which needs network access and `git`. Catch2 is located once, in the root, so the core tests and every example's tests see the same `Catch2::Catch2WithMain`.
 
-**What the suites are.** The core suite (`liteui_core`) is one translation unit, `tests/liteui_tests.cpp`. It defines `LITEUI_IMPLEMENTATION` itself and then includes each case file from `tests/cases/*.inc`: core types, layout, platform, XML, and SVG paths, primitives and documents, and the GL canvas context (`canvas_gl_context.inc`, which runs it against a software renderer so no GPU is needed). New `.inc` files are picked up on the next configure. Examples with a `tests/` folder, such as `counter`, register their own tests through the same helper, `liteui_add_test()`.
+**What the suites are.** The core suite (`liteui_core`) is one translation unit, `tests/liteui_tests.cpp`. It links the `liteui` library, includes the library's private headers from `src/` to reach internals such as `liteui_layout`, `liteui_svg` and the clipboard, and then includes each case file from `tests/cases/*.inc`: core types, layout, platform, XML, and SVG paths, primitives and documents, and the GL canvas context (`canvas_gl_context.inc`, which runs it against a software renderer so no GPU is needed). New `.inc` files are picked up on the next configure. Examples with a `tests/` folder, such as `counter`, register their own tests through the same helper, `liteui_add_test()`.
 
 **Running them.**
 
@@ -242,30 +242,23 @@ Programs built this way print a short report to **stderr** about once per second
 
 > **Windows only for now.** The timing probes exist only in the Windows backend. A Linux build with `LITEUI_PROFILE` compiles and runs normally but prints nothing. The stage list, how to read the output and the known gaps are in [PROFILING.md](PROFILING.md).
 
-Without CMake, define `LITEUI_PROFILE` for the translation unit that defines `LITEUI_IMPLEMENTATION`.
+Without CMake, define `LITEUI_PROFILE` when compiling the library's sources (see [Without CMake](#without-cmake)).
 
 ## Using LiteUI in your own project
 
-### Rule 1: one implementation per program
-
-`liteui.hpp` is cheap to include everywhere. The implementation is compiled only where you define `LITEUI_IMPLEMENTATION` first, and that must happen in **exactly one** `.cpp` file of each executable:
+LiteUI is a **static library** plus a set of public headers. Your own code needs only the headers; the library carries the platform backend and its dependencies.
 
 ```cpp
-// ui.cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 ```
 
-### With CMake
+### With CMake: `add_subdirectory` or `FetchContent`
 
 ```cmake
 add_subdirectory(path/to/liteui)
 
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE liteui::liteui)
-if(MSVC)
-    target_compile_options(app PRIVATE /utf-8)
-endif()
 ```
 
 Or with `FetchContent`:
@@ -278,44 +271,75 @@ FetchContent_Declare(liteui
 FetchContent_MakeAvailable(liteui)
 ```
 
-`liteui::liteui` is a header-only `INTERFACE` library. Because the implementation is compiled inside your executable, everything it needs propagates to whatever links it: the include path, `cxx_std_23`, the optional `LITEUI_PROFILE` define, the platform libraries, and on Linux the vendored `liteui_wayland_protocols` static library that carries the include directory for the generated protocol headers.
+Linking `liteui::liteui` is all you need: the include path, `cxx_std_23`, `/utf-8` on MSVC, the platform libraries, and (on Linux) the vendored `liteui_wayland_protocols` static library all come with it. The platform libraries are private to LiteUI, so your own code compiles without the Wayland, Cairo, Pango or EGL include paths.
 
-To enable the profiler for a subproject build, set the option before adding LiteUI:
+### With CMake: an installed copy
+
+Build and install LiteUI once, then find it from any project:
+
+```sh
+cmake -S path/to/liteui -B build/liteui-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DLITEUI_BUILD_TESTS=OFF -DLITEUI_BUILD_EXAMPLES=OFF
+cmake --build build/liteui-release
+cmake --install build/liteui-release --prefix /path/to/prefix
+```
 
 ```cmake
-set(LITEUI_PROFILE ON CACHE BOOL "" FORCE)
+find_package(liteui REQUIRED)     # configure with -DCMAKE_PREFIX_PATH=/path/to/prefix
+target_link_libraries(app PRIVATE liteui::liteui)
+```
+
+The install tree contains `include/liteui/`, the static library (and, on Linux, the Wayland protocol library it depends on) and the package files under `lib/cmake/liteui/`. On Linux the package looks the system libraries up again with `pkg-config`, so the same development packages ([Linux setup](#linux-setup)) must be present when your project configures. The version check is `SameMinorVersion`: before 1.0, a minor bump may break the API.
+
+`tests/consumer/` is a small program that builds both ways (installed package and `add_subdirectory`) and runs; the `Consumer check` workflow does exactly that on Windows and Linux. Use it as a template.
+
+### Library options
+
+Set these when configuring LiteUI; they apply to the library itself, because it is compiled once:
+
+| Option | Default | Effect |
+|---|---|---|
+| `LITEUI_INSTALL` | `ON` top-level, `OFF` as a subproject | Install rules and the `liteui` CMake package |
+| `LITEUI_NO_DPI_AWARENESS` | `OFF` | Windows: do not make the process DPI aware |
+| `LITEUI_NO_PNG_SCALE16` | `OFF` | Linux: do not use libpng's 16-to-8-bit scaling |
+
+For a subproject build, set them before adding LiteUI:
+
+```cmake
+set(LITEUI_NO_DPI_AWARENESS ON CACHE BOOL "" FORCE)
 add_subdirectory(path/to/liteui)
 ```
 
 ### Without CMake
 
-These commands are a starting point; adjust paths to your layout.
+Build the library from its sources, then link it. These commands are a starting point; adjust paths to your layout. The platform-specific sources are told apart by name: Windows ones contain `win32`, `dwrite`, `codec_wic` or `d2d`; Linux ones contain `wayland`, `linux`, `pango`, `png_jpeg`, `/gl/` or are `keymap.cpp` under `platform/wayland/`. Everything else is shared (this is the same split as the `if(WIN32)` / `else()` lists in `CMakeLists.txt`).
 
-**Windows (MSVC, from a developer prompt):**
+**Windows (MSVC, from a developer prompt).** Compile the shared and Windows-specific sources listed in `CMakeLists.txt` (27 files: everything under `src/` that is not in the Linux list) with `cl /std:c++latest /EHsc /utf-8 /c /I include /I src <files>`, and archive the objects with `lib /OUT:liteui.lib *.obj`. The Windows system libraries are requested by `#pragma comment(lib, ...)` inside the objects (`user32 gdi32 d2d1 d3d11 dxgi dwrite windowscodecs ole32 shell32`), so linking your program needs only the archive:
 
 ```bat
-cl /std:c++latest /EHsc /utf-8 /I path\to\liteui main.cpp ^
-   user32.lib gdi32.lib d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib
+cl /std:c++latest /EHsc /utf-8 /I path\to\liteui\include main.cpp liteui.lib
 ```
 
-**Linux (GCC):** the three generated protocol files are C, so compile them with a C compiler and link the objects in:
+Because the file list is long, building the library through CMake (above) is the less error-prone route on Windows.
+
+**Linux (GCC).** The vendored protocol files are C, so compile them with a C compiler:
 
 ```sh
-P=path/to/liteui/platform/wayland-protocols
-gcc -c $P/xdg-shell-protocol.c      -o xdg-shell-protocol.o
-gcc -c $P/xdg-decoration-protocol.c -o xdg-decoration-protocol.o
-gcc -c $P/tablet-protocol.c         -o tablet-protocol.o
+L=path/to/liteui
+P=$L/platform/wayland-protocols
+DEPS="wayland-client wayland-cursor wayland-egl cairo pangocairo egl glesv2 xkbcommon libpng libjpeg"
 
-g++ -std=c++23 -DLITEUI_CANVAS_GL -I path/to/liteui -I $P main.cpp \
-    xdg-shell-protocol.o xdg-decoration-protocol.o tablet-protocol.o \
-    $(pkg-config --cflags --libs wayland-client wayland-cursor wayland-egl \
-        cairo pangocairo egl glesv2 xkbcommon libpng libjpeg) \
-    -o app
+mkdir -p obj && cd obj
+for f in $P/*-protocol.c; do gcc -c $f; done
+g++ -std=c++23 -O2 -c -I$L/include -I$L/src -I$P $(pkg-config --cflags $DEPS) \
+    $(find $L/src -name '*.cpp' | grep -v -E 'win32|dwrite|codec_wic|d2d')
+ar rcs libliteui.a *.o
+cd ..
+
+g++ -std=c++23 -I$L/include main.cpp obj/libliteui.a $(pkg-config --libs $DEPS) -o app
 ```
 
-The `-I $P` is required: the implementation includes `xdg-shell-client-protocol.h`, `xdg-decoration-client-protocol.h` and `tablet-client-protocol.h` by bare name.
-
-`-DLITEUI_CANVAS_GL` selects the OpenGL ES 3.0 canvas backend, which is what the CMake target enables by default on Linux. Leave it out to get the Cairo canvas backend instead. Define it (or not) in the translation unit that defines `LITEUI_IMPLEMENTATION`.
+The `-I$P` is required while compiling the library: its sources include `xdg-shell-client-protocol.h`, `xdg-decoration-client-protocol.h` and the other generated headers by bare name. Your own program does not need it.
 
 ## Wayland protocol bindings
 
@@ -370,13 +394,16 @@ Install the development package for the named module, using the table in [Linux 
 See [What happens when files are missing](#what-happens-when-files-are-missing). Install `libwayland-bin` and `wayland-protocols`, run `regen-protocols`, commit the result, and re-run CMake.
 
 **`xdg-shell-client-protocol.h: No such file or directory`.**
-Your target is not linking `liteui::liteui`, or you are compiling by hand without the protocol directory on the include path. Link the CMake target, or add `-I platform/wayland-protocols`.
+You are compiling the library's own sources by hand without the protocol directory on the include path. Add `-I platform/wayland-protocols`. Your application code never needs it (the public headers do not include protocol headers); if you see this from your own file, you are including a private header from `src/`.
+
+**Undefined references to `LiteUI::...`, `View::...` or `liteui_image::...`.**
+The program is not linking the `liteui` library. Link `liteui::liteui` (CMake), or `libliteui.a` followed by the platform libraries (command line; the library must come before the libraries it needs).
 
 **Duplicate symbol / multiple definition errors at link time.**
-`LITEUI_IMPLEMENTATION` is defined in more than one `.cpp` of the same executable. Keep it in exactly one.
+The library's sources were compiled into your program *and* `libliteui.a` is linked as well. Do one or the other.
 
-**Undefined references to `LiteUI::...` or `View::...`.**
-The opposite problem: no translation unit in the executable defines `LITEUI_IMPLEMENTATION` before including the header.
+**`find_package(liteui)` fails on Linux with "No package '...' found".**
+The installed package looks the system libraries up again through `pkg-config`. Install the development packages from [Linux setup](#linux-setup) and make sure `pkg-config` is installed.
 
 **The program throws `std::runtime_error` at startup on Linux.**
 The backend reports initialization failures with exceptions. "Failed to connect to Wayland display" means you are not in a Wayland session (or `WAYLAND_DISPLAY` is not set, for example over SSH or in a container). "Missing required Wayland globals" means the compositor did not offer an interface LiteUI needs. A message saying LiteUI "needs an OpenGL ES 3.0 capable EGL driver" (or that it got an older GL version) means the EGL driver cannot provide ES 3.0, which usually points to missing GPU drivers or Mesa libraries, or a software or remote-desktop GL stack that only offers ES 2.0. Any other EGL error is an initialization failure of the same kind.
@@ -385,7 +412,7 @@ The backend reports initialization failures with exceptions. "Failed to connect 
 The OpenGL ES development package you installed only has the ES 2.0 headers, or is missing. Install the one that ships `GLES3/gl3.h` (on Debian/Ubuntu, `libgles-dev`).
 
 **Garbled non-ASCII text in source on MSVC.**
-Add `/utf-8` to your compile options.
+Add `/utf-8` to your compile options (linking `liteui::liteui` does it for you).
 
 **Catch2 download fails at configure.**
 Install Catch2 v3 from your package manager or vcpkg so the root `CMakeLists.txt` finds it, or configure with `-DLITEUI_BUILD_TESTS=OFF`.

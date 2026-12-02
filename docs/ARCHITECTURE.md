@@ -1,9 +1,9 @@
 # Architecture
 
-This document explains how LiteUI is put together: what lives where in `liteui.hpp`, how a UI description becomes pixels, how input and updates flow, and how the Windows and Linux backends fit into the same design. It is for people who want to read, debug or extend the library. For how to *use* it, start with the [README](../README.md) and [API.md](API.md).
+This document explains how LiteUI is put together: where things live in `include/liteui/` and `src/`, how a UI description becomes pixels, how input and updates flow, and how the Windows and Linux backends fit into the same design. It is for people who want to read, debug or extend the library. For how to *use* it, start with the [README](../README.md) and [API.md](API.md).
 
 - [Design principles](#design-principles)
-- [Map of the header](#map-of-the-header)
+- [Source layout](#source-layout)
 - [Public surface versus implementation](#public-surface-versus-implementation)
 - [The data model](#the-data-model)
 - [The update cycle](#the-update-cycle)
@@ -20,60 +20,61 @@ This document explains how LiteUI is put together: what lives where in `liteui.h
 
 ## Design principles
 
-- **One header, one implementation translation unit.** Everything is in `liteui.hpp`. The implementation sits behind `LITEUI_IMPLEMENTATION` and is compiled into exactly one `.cpp` per program.
+- **A small public API over a compiled library.** The public headers (`include/liteui/`) declare everything an application uses and never include a platform SDK header; the implementation is a static library built from `src/`.
 - **A retained tree you describe once.** You build a tree of `View`s with styles and callbacks, hand it to the window, and the library owns it from then on.
 - **Poll, don't push.** Instead of an observable or a diffing layer, fields that can change are `Dynamic<T>`: a value or a callback. After every event the library polls the callbacks, compares against a cached copy, and relays out and repaints only if something changed.
 - **No runtime polymorphism for platforms.** Windows and Linux are selected with `#if defined(_WIN32)`, and the canvas backend with `LITEUI_CANVAS_GL`, not virtual interfaces. The public `LiteUI` and `CanvasContext` classes are thin handles that forward into backend classes.
 - **Native, GPU-accelerated rendering per platform.** Direct3D 11 with Direct2D 1.1 and DirectWrite on Windows; EGL with OpenGL ES 3.0 on Linux (Wayland), using Pango and Cairo to rasterize text. No bundled rasterizer or font engine.
 - **Pure logic is separable.** Layout, pointer routing, XML, SVG parsing and key mapping are plain code. They have no window dependency, which is why they can be unit-tested directly. Even the GL canvas context is a template over its renderer, so tests can run it against a software renderer without a GPU.
 
-## Map of the header
+## Source layout
 
-`liteui.hpp` is organized public-first, then implementation.
+The public headers are organized bottom-up: each one only uses what the ones before it declare. `<liteui/liteui.hpp>` includes them all.
 
 ```
-PUBLIC (always compiled)
-  basic types          Color, Size, EdgeInsets, Dynamic<T>, enums, CanvasImage
-  input types          Key, KeyModifiers, KeyEvent
-  pointer types        PointerType, PointerEvent, WheelEvent, PointerCallback, Cursor
-  pixel types          PixelFormat, ImageBuffer, DisplaySettings
-  Style                layout + box + scroll + cursor properties
-  leaf nodes           Text, TextInput, Image, Svg, Canvas, CanvasContext
-  View                 the retained node, with View::Computed
-  LiteUI               the window handle
-  helper declarations  file pickers, liteui_clipboard, liteui_image, liteui_text
-
-#ifdef LITEUI_IMPLEMENTATION
-  profiler             liteui_prof
-  file pickers         liteui_filepicker
-  clipboard            liteui_clipboard
-  image codecs         liteui_image (decode, probe, encode, convert)
-  XML parser           liteui_xml
-  SVG                  liteui_svg
-  text backend         liteui_text
-  canvas backends      Windows: CanvasContextImpl (Direct2D)
-                       Linux:   liteui_canvas_gl::Renderer + GlCanvasContext<>  (LITEUI_CANVAS_GL, default)
-                                or CanvasContextImpl (Cairo)                     (fallback)
-  layout               liteui_layout
-  pointer routing      liteui_pointer::Router (hit-testing, capture, clicks)
-  window core          LiteUIImpl: state, update cycle, input dispatch
-  window, Windows      Win32 window + WndProc + D3D11/DXGI swap chain + Direct2D painting
-  window, Linux        Wayland + EGL/GLES 3.0 + xkbcommon + wl_touch + tablet_v2
-  glue                 View::toView overloads, LiteUI forwarding methods, run()
-#endif
+include/liteui/
+  core/      color, input (Key, KeyModifiers, KeyEvent), events (PointerEvent, WheelEvent,
+             DropEvent, PointerCallback, Cursor), Dynamic<T>
+  layout/    style (Size, EdgeInsets, enums, Style), view (View and View::Computed)
+  widgets/   text, text_input, image, svg, canvas
+  gfx/       pixel_format, image_buffer, image_display, image_codec (liteui_image),
+             canvas_image, canvas_types, canvas_sampling, canvas_damage, canvas_texture,
+             canvas_context
+  platform/  file_dialog, clipboard (liteui_clipboard)
+  window.hpp the LiteUI window handle
 ```
 
-This order is deliberate: each layer only uses things defined above it (layout uses the text backend for measurement; the window core uses layout, the pointer router and the canvas backends; the platform windows use the core).
+The implementation lives in `src/`; private headers sit beside their `.cpp`:
+
+```
+src/
+  window/      LiteUIImpl (window_impl.hpp): window_core.cpp (state, update cycle, input
+               dispatch), win32/ (Win32 window + WndProc + D3D11/DXGI + Direct2D painting),
+               wayland/ (Wayland + EGL/GLES 3.0 + xkbcommon + wl_touch + tablet_v2);
+               window.cpp is the public LiteUI forwarding class
+  core/        layout (liteui_layout), pointer router (liteui_pointer::Router: hit-testing,
+               capture, clicks), drop dispatch, wheel normalization
+  widgets/     View::toView overloads for Text, TextInput, Image, Svg, Canvas
+  svg/         liteui_xml, liteui_svg
+  text/        text backend (liteui_text): DirectWrite on Windows, Pango/Cairo on Linux
+  image/       liteui_image codecs: codec_common + WIC (Windows) or libpng/libjpeg (Linux)
+  clipboard/   liteui_clipboard: common (DIB, fallback) + Win32, Linux tools, native Wayland
+  dialogs/     liteui_filepicker: Win32 dialogs, zenity/kdialog on Linux
+  canvas/      CanvasContext forwarders; d2d/ (Windows: CanvasContextImpl on Direct2D),
+               gl/ (Linux: liteui_canvas_gl::Renderer + GlCanvasContext<>)
+  platform/    win32_common / linux_common (the SDK headers each backend needs), drop target,
+               xkb keymap
+```
+
+Platform-specific sources are selected by CMake (`if(WIN32)`), not by `#if` inside shared files, except where a member of `LiteUIImpl` is declared once in `window_impl.hpp` and defined per platform. This order is deliberate: each layer only uses things from the layers above it (layout uses the text backend for measurement; the window core uses layout, the pointer router and the canvas backends; the platform windows use the core).
 
 ## Public surface versus implementation
 
-The public half of the header must compile everywhere without platform SDK headers, so it uses **opaque handles**:
+The public headers must compile everywhere without platform SDK headers, so they use **opaque handles**:
 
-- **`LiteUI`** holds a pointer to `LiteUIImpl`, which is only *defined* in the implementation section. Every `LiteUI` method is a one-line forwarder.
-- **`CanvasContext`** is a public class with no data. Its methods are defined in the implementation as `static_cast<CanvasContextImpl *>(this)->...`. The context you receive in `onPaint` is really the platform's concrete canvas class (`CanvasContextImpl` on Windows and for the Cairo fallback; on Linux/GL, `CanvasContextImpl` is the production instantiation of `GlCanvasContext<Renderer>`). There are no virtual functions, so there is no vtable and no indirect call, only a cast the compiler can see through.
+- **`LiteUI`** holds a pointer to `LiteUIImpl`, which is only *defined* in the library (`src/window/window_impl.hpp`). Every `LiteUI` method is a one-line forwarder (`src/window/window.cpp`).
+- **`CanvasContext`** is a public class with no data. Its methods are defined in the library (`src/canvas/canvas_context.cpp`) as `static_cast<CanvasContextImpl *>(this)->...`. The context you receive in `onPaint` is really the platform's concrete canvas class (`CanvasContextImpl` on Windows; on Linux/GL, `CanvasContextImpl` is the production instantiation of `GlCanvasContext<Renderer>`, compiled once in `gl_canvas_context.cpp`). There are no virtual functions, so there is no vtable and no indirect call, only a cast.
 - **`View::Computed`** holds the backend's cached resources (text layouts, GPU textures, canvas bitmaps) as forward-declared or type-erased pointers. Releasing them is centralized in `View::freeTextResources()`, because `View`s are copied while a tree is built and a resource must be released exactly once.
-
-The header also guards against being compiled twice with `LITEUI_IMPLEMENTATION_DONE`.
 
 ## The data model
 
@@ -273,9 +274,9 @@ When you change behavior in the shared core, check both backends; when you chang
 
 ## Build architecture
 
-- **`liteui::liteui` is an `INTERFACE` library.** It contributes the include path, `cxx_std_23`, optional `LITEUI_PROFILE`, `LITEUI_CANVAS_GL` (Linux, on by default), and the platform libraries. The implementation is compiled inside the consuming executable.
+- **`liteui::liteui` is a static library.** It contributes the include path, `cxx_std_23` (and `/utf-8` on MSVC) and links the platform libraries privately. `install()` rules and a `liteui` CMake package (`find_package(liteui)`) are generated for top-level builds; the Linux package finds the system libraries again through `pkg-config`. `tests/consumer/` and the `Consumer check` workflow build a small program against both the installed package and the source tree.
 - **Wayland protocol bindings are vendored** (`platform/wayland-protocols/`: `xdg-shell`, `xdg-decoration` and `tablet-unstable-v2`), so consumers need only the runtime libraries, not `wayland-scanner`. A `regen-protocols` target regenerates them. See [API.md](API.md#compile-time-switches-and-cmake) for the options and presets.
-- **Tests compile the implementation themselves.** The core test suite is a single translation unit that defines `LITEUI_IMPLEMENTATION` so it can reach internals such as `liteui_layout`, `liteui_pointer` and `liteui_svg`; the GL canvas context is tested through a software renderer, with no GPU involved. See [TESTING.md](TESTING.md) and [BUILDING.md](BUILDING.md).
+- **Tests link the library and include its private headers.** The core test suite is a single translation unit that links `liteui::liteui` and includes headers from `src/` (through the `liteui_internal` target) to reach internals such as `liteui_layout`, `liteui_pointer` and `liteui_svg`; the GL canvas context is tested through a software renderer, with no GPU involved. See [TESTING.md](TESTING.md) and [BUILDING.md](BUILDING.md).
 
 ## Costs and trade-offs
 

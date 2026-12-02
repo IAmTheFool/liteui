@@ -1,10 +1,9 @@
 # LiteUI
 
-A single-header, retained-mode C++23 GUI library with a flexbox-style layout engine and native rendering backends: **Direct3D 11 + Direct2D + DirectWrite** on Windows and **Wayland + EGL/OpenGL ES 3.0 + Cairo/Pango** on Linux. Both draw on the GPU, and mouse, pen and touch input share one event model.
+A retained-mode C++23 GUI library with a flexbox-style layout engine and native rendering backends: **Direct3D 11 + Direct2D + DirectWrite** on Windows and **Wayland + EGL/OpenGL ES 3.0 + Cairo/Pango** on Linux. Both draw on the GPU, and mouse, pen and touch input share one event model.
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 int main()
 {
@@ -32,7 +31,7 @@ int main()
 |:---:|:---:|:---:|
 | [![Code editor](screenshots/code_editor.png)](examples/others/codeeditor.cpp) | [![Inputs](screenshots/inputs.png)](examples/others/inputs.cpp) | [![Paint](screenshots/paint.png)](examples/others/paint.cpp) |
 
-Each image links to the single-file demo that produced it, all built from the same `liteui.hpp`. The demos are in [`examples/others/`](examples/others/).
+Each image links to the single-file demo that produced it, all built on the same library. The demos are in [`examples/others/`](examples/others/).
 
 ## Contents
 
@@ -50,7 +49,7 @@ Each image links to the single-file demo that produced it, all built from the sa
 
 ## Why LiteUI
 
-- **One header.** Everything lives in `liteui.hpp`. Declarations are cheap to include; the platform backend is compiled in exactly one translation unit per program (see [Using the header](#using-the-header)).
+- **A compiled library with a small public API.** `#include <liteui/liteui.hpp>` and link `liteui::liteui`. The platform backend is built into the library and the public headers never include platform SDK headers, so your code needs no Wayland, Cairo or Win32 include paths (see [Using the library](#using-the-library)).
 - **Retained tree, declarative-ish authoring.** You build a tree of `View`s, set a `Style`, attach callbacks, and hand it to `LiteUI::setRoot`. The library lays it out, paints it, and keeps it up to date.
 - **Flexbox-subset layout.** Row/column direction, `justifyContent`, `alignItems`, `gap`, wrapping with `alignContent`, `flexGrow`/`flexShrink`, min/max sizes, margin/padding, absolute positioning, z-index, `display: none` and `visibility: hidden` analogs, and per-axis overflow with scrollbars.
 - **`Dynamic<T>` fields.** Most style and text fields accept either a plain value or a callback. LiteUI re-polls the callbacks after every dispatched event, so UI state is "assign a lambda once", not "push updates by hand".
@@ -75,30 +74,25 @@ The bundled CMake presets use **MSVC** on Windows and **GCC** on Linux. The proj
 
 New to LiteUI? The [step-by-step tutorial](docs/GETTING_STARTED.md) builds a counter, a todo list, a custom-drawn widget and a background worker. The sections below are the short version.
 
-### Using the header
+### Using the library
 
-Include `liteui.hpp` wherever you need the API. In **exactly one** `.cpp` file of each executable, define `LITEUI_IMPLEMENTATION` first. That is the translation unit that compiles the backend and sees the platform headers:
+Include the umbrella header wherever you need the API, and link the `liteui` library:
 
 ```cpp
-// ui.cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 ```
 
-A program with a single `.cpp` just does both in that file. Defining it in more than one translation unit of the same program will produce duplicate symbols.
+The public headers live in [`include/liteui/`](include/liteui/) and can also be included one by one (`liteui/layout/view.hpp`, `liteui/gfx/image_codec.hpp`, ...). They are self-contained and never include a platform SDK header. Everything is in the global namespace.
 
 ### With CMake (recommended)
 
-`liteui::liteui` is a header-only `INTERFACE` library. Because the implementation is compiled inside *your* executable, linking it supplies everything the backend needs: the include path, `cxx_std_23`, the platform libraries, and (on Linux) the vendored Wayland protocol bindings.
+`liteui::liteui` is a **static library**. Linking it supplies the include path, `cxx_std_23` (and `/utf-8` on MSVC), and the platform libraries the backend needs.
 
 ```cmake
 add_subdirectory(path/to/liteui)          # or FetchContent, see below
 
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE liteui::liteui)
-if(MSVC)
-    target_compile_options(app PRIVATE /utf-8)
-endif()
 ```
 
 With `FetchContent`:
@@ -113,12 +107,37 @@ FetchContent_MakeAvailable(liteui)
 
 When LiteUI is pulled in as a subproject it never downloads Catch2 and never builds its tests or examples. Those are top-level only.
 
+**Installed copy.** Build, install and use it with `find_package`:
+
+```sh
+cmake -S liteui -B build -DCMAKE_BUILD_TYPE=Release -DLITEUI_BUILD_TESTS=OFF -DLITEUI_BUILD_EXAMPLES=OFF
+cmake --build build
+cmake --install build --prefix /path/to/prefix
+```
+
+```cmake
+find_package(liteui REQUIRED)             # with CMAKE_PREFIX_PATH=/path/to/prefix
+target_link_libraries(app PRIVATE liteui::liteui)
+```
+
+On Linux the package finds the system libraries again through `pkg-config`, so the same development packages must be installed (see [Dependencies](#dependencies)). [`tests/consumer/`](tests/consumer/) is a minimal program that builds both ways; CI runs it.
+
+**Library options** (set them when configuring LiteUI; they apply to the library itself):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `LITEUI_INSTALL` | `ON` top-level, `OFF` as a subproject | Generate install rules and the `liteui` CMake package |
+| `LITEUI_NO_DPI_AWARENESS` | `OFF` | Windows: do not make the process DPI aware (your app manages it) |
+| `LITEUI_NO_PNG_SCALE16` | `OFF` | Linux: do not use libpng's 16-to-8-bit scaling (`png_set_scale_16`) |
+
 ### Without CMake
 
-Copy `liteui.hpp` into your project and compile with C++23. You must provide the platform pieces yourself:
+Build the library yourself and link it. Compile every `.cpp` for your platform under `src/` (the lists are the `if(WIN32)` / `else()` blocks in [`CMakeLists.txt`](CMakeLists.txt); everything in `src/` except the other platform's files) with C++23, `-Iinclude -Isrc`, then archive or link the objects into your program:
 
-- **Windows:** link `user32 gdi32 d3d11 dxgi d2d1 dwrite windowscodecs ole32`.
-- **Linux:** link wayland-client, wayland-cursor, wayland-egl, cairo, pangocairo, egl, glesv2, xkbcommon, libpng and libjpeg, compile the generated `xdg-shell`, `xdg-decoration` and `tablet` protocol `.c` files, and put their headers on the include path (the header includes `xdg-shell-client-protocol.h`, `xdg-decoration-client-protocol.h` and `tablet-client-protocol.h`). The repository ships these under `platform/wayland-protocols/`. Also define `LITEUI_CANVAS_GL` for the OpenGL ES canvas backend (the CMake target does this for you on Linux); without it you get the Cairo canvas backend. See [`docs/BUILDING.md`](docs/BUILDING.md) for a complete command line.
+- **Windows:** link `user32 gdi32 d3d11 dxgi d2d1 dwrite windowscodecs ole32`, and compile with `/utf-8`.
+- **Linux:** link wayland-client, wayland-cursor, wayland-egl, cairo, pangocairo, egl, glesv2, xkbcommon, libpng and libjpeg, and compile the generated `xdg-shell`, `xdg-decoration`, `tablet`, `viewporter` and `fractional-scale` protocol `.c` files with their headers on the include path (the repository ships them under `platform/wayland-protocols/`).
+
+Your own code needs only `-Iinclude`. See [`docs/BUILDING.md`](docs/BUILDING.md) for a complete command line.
 
 ### Dependencies
 
@@ -381,7 +400,7 @@ The generator is Ninja. On Windows the MSVC presets expect an environment where 
 
 ### Tests
 
-Tests use [Catch2](https://github.com/catchorg/Catch2) v3. An installed Catch2 is preferred; otherwise v3.8.1 is fetched. The core suite (`liteui_core`) is a single translation unit that defines `LITEUI_IMPLEMENTATION` and includes every case file from `tests/cases/*.inc`: core types, pixel formats, `ImageBuffer`, image conversion, display and codecs, XML, SVG, layout, pointer events, the Linux keysym mapping, and (on Linux with the GL canvas backend) the GL canvas helpers and context, which run against a software renderer so no GPU is needed. An opt-in `[hardware]` case opens a real window and checks the actual canvas backend. Examples that ship a `tests/` folder register their own.
+Tests use [Catch2](https://github.com/catchorg/Catch2) v3. An installed Catch2 is preferred; otherwise v3.8.1 is fetched. The core suite (`liteui_core`) is a single translation unit that links the library, includes its private headers (`src/`) to reach internals such as `liteui_layout` and `liteui_svg`, and includes every case file from `tests/cases/*.inc`: core types, pixel formats, `ImageBuffer`, image conversion, display and codecs, XML, SVG, layout, pointer events, the Linux keysym mapping, and (on Linux with the GL canvas backend) the GL canvas helpers and context, which run against a software renderer so no GPU is needed. An opt-in `[hardware]` case opens a real window and checks the actual canvas backend. Examples that ship a `tests/` folder register their own.
 
 ```sh
 ctest --preset msvc-release          # or gcc-release, gcc-debug-asan, ...
@@ -407,18 +426,29 @@ On a fresh checkout that is missing those files, configure still succeeds with a
 ## Project layout
 
 ```
-liteui.hpp                 the library (API at the top, implementation under LITEUI_IMPLEMENTATION)
-CMakeLists.txt             liteui::liteui target; tests and examples when top-level
+include/liteui/            the public headers (umbrella: liteui.hpp)
+  core/ layout/ widgets/ gfx/ platform/   colors/input/events, Style and View, leaf nodes,
+                                          pixel formats / images / canvas, clipboard and pickers
+  window.hpp               the LiteUI class
+src/                       the implementation (private headers sit beside their .cpp)
+  window/                  LiteUIImpl: window_core.cpp (shared), win32/ and wayland/ backends
+  core/                    layout, pointer router, drop dispatch, wheel normalization
+  widgets/                 View::toView for Text, TextInput, Image, Svg, Canvas
+  svg/                     XML and SVG parsers
+  text/ image/ clipboard/ dialogs/   per-platform backends behind private headers
+  canvas/                  Canvas context: d2d/ (Windows), gl/ (Linux, OpenGL ES)
+  platform/                shared platform headers (win32_common.hpp, linux_common.hpp)
+CMakeLists.txt             the liteui library (static), install rules; tests and examples when top-level
 CMakePresets.json          msvc-* and gcc-* configure/build/test presets
-cmake/LiteuiTests.cmake    liteui_add_test() and sanitizer helpers
-platform/wayland-protocols vendored xdg-shell / xdg-decoration / tablet-v2 bindings (Linux)
-tests/                     Catch2 suite: liteui_tests.cpp + cases/*.inc
+cmake/                     LiteuiTests.cmake (test helpers), liteuiConfig.cmake.in (package)
+platform/wayland-protocols vendored xdg-shell / xdg-decoration / tablet-v2 / ... bindings (Linux)
+tests/                     Catch2 suite: liteui_tests.cpp + cases/*.inc; consumer/ smoke test
 examples/                  hello, counter, literoom, others/
 docs/                      documentation
-.github/workflows/         CI (build, release, single-header check)
+.github/workflows/         CI (build, consumer check, release)
 ```
 
-Inside `liteui.hpp`, the public declarations come first (colors, keys, pointer events, pixel formats and `ImageBuffer`, `Style`, leaf nodes, `CanvasContext`, `View`, `LiteUI`). After that, the `LITEUI_IMPLEMENTATION` section contains, in order: the optional profiler, file pickers, clipboard, image codecs, the XML and SVG parsers, the text backend, the Canvas backends, the layout engine, the pointer router, and the Win32 / Wayland window implementation.
+The public headers declare everything an application uses; `src/` is described in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#source-layout).
 
 ## Known limitations
 
@@ -437,7 +467,7 @@ Detailed guides live in [`docs/`](docs/):
 
 - `GETTING_STARTED.md`: a step-by-step tutorial from an empty folder to a working app
 - `PLATFORM_NOTES.md`: every Windows and Linux difference in one place, plus known platform gaps
-- `ARCHITECTURE.md`: how the library is put together: header layout, update cycle, rendering, event loops and threading
+- `ARCHITECTURE.md`: how the library is put together: source layout, update cycle, rendering, event loops and threading
 - `API.md`: reference for the public types and functions, including pointer events and image helpers
 - `BUILDING.md`: platform setup, presets and options
 - `LAYOUT.md`: the layout engine and `Style` in depth

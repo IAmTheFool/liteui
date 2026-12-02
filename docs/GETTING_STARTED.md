@@ -38,13 +38,9 @@ add_subdirectory(third_party/liteui)
 
 add_executable(myapp main.cpp)
 target_link_libraries(myapp PRIVATE liteui::liteui)
-
-if(MSVC)
-    target_compile_options(myapp PRIVATE /utf-8)
-endif()
 ```
 
-Linking `liteui::liteui` is all that is needed. It supplies the include path, C++23, the platform libraries, and (on Linux) the bundled Wayland protocol bindings. Using LiteUI as a subproject builds neither its tests nor its examples.
+Linking `liteui::liteui` is all that is needed. LiteUI is a static library: the first configure builds it (a few minutes the first time), and linking it supplies the include path, C++23 (and `/utf-8` on MSVC), the platform libraries, and (on Linux) the bundled Wayland protocol bindings. Using LiteUI as a subproject builds neither its tests nor its examples. If you would rather install LiteUI once and use `find_package(liteui)`, see [BUILDING.md](BUILDING.md#using-liteui-in-your-own-project).
 
 Build and run (on Windows, from an **x64 Native Tools Command Prompt for VS**, so `cl.exe` and Ninja are on `PATH`):
 
@@ -56,7 +52,7 @@ cmake --build build
 
 On Windows an ordinary `int main` program also opens a console window. That is fine for development and useful for printing diagnostics.
 
-> **Rule you must remember.** In **exactly one** `.cpp` file of your program, `#define LITEUI_IMPLEMENTATION` before including `liteui.hpp`. That file compiles the platform backend. A program with a single `main.cpp` simply does it there. Defining it in two files gives duplicate-symbol errors; defining it in none gives undefined references.
+> **Include and link.** Your code includes `<liteui/liteui.hpp>` and links `liteui::liteui`; the platform backend is inside the library. If the link fails with undefined `LiteUI::...` references, the target is not linked to `liteui::liteui`.
 
 ---
 
@@ -65,8 +61,7 @@ On Windows an ordinary `int main` program also opens a console window. That is f
 `main.cpp`:
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 int main()
 {
@@ -106,8 +101,7 @@ Run it and you should see a centered "Hello World".
 Here is the idea that makes LiteUI feel small: **you do not push updates to the screen.** Fields that can change take a *callback* instead of a value. After every event (a click, a key, a timer tick) LiteUI calls those callbacks, notices what changed, and relays out and repaints for you.
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <functional>
 #include <string>
@@ -174,8 +168,7 @@ Things to notice:
 This step adds a `TextInput` and a **keyed list**: a container whose children come from a list of keys, so adding or removing one item builds or frees one row instead of rebuilding everything.
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
 
 #include <algorithm>
 #include <functional>
@@ -403,8 +396,7 @@ Rules of thumb:
 
 | Symptom | Cause and fix |
 |---|---|
-| Linker errors about `LiteUI::...` or `View::...` | No `.cpp` defines `LITEUI_IMPLEMENTATION` before including the header. |
-| "multiple definition" errors | `LITEUI_IMPLEMENTATION` is defined in more than one `.cpp`. Keep it in exactly one. |
+| Linker errors about `LiteUI::...` or `View::...` | The target is not linked to `liteui::liteui`. |
 | The window is empty, or the UI is a small box in a corner | The root is `Fit` by default. Give it `Size::full()` for width and height. |
 | Compile error assigning `8` to a style field | `Dynamic<float>` fields reject `int` (narrowing). Write `8.0f`. |
 | A `Canvas` or `TextInput` is invisible | It has no intrinsic size. Give it a `Size::pixel`, `Size::full()` or `flexGrow`. |

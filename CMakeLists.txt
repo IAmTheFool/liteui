@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.21)
-project(liteui LANGUAGES CXX)
+
+# The version lives in one place: include/liteui/version.hpp.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/liteui/version.hpp" _liteui_version_hpp)
+string(REGEX MATCH "LITEUI_VERSION_MAJOR ([0-9]+)" _ "${_liteui_version_hpp}")
+set(_liteui_version_major "${CMAKE_MATCH_1}")
+string(REGEX MATCH "LITEUI_VERSION_MINOR ([0-9]+)" _ "${_liteui_version_hpp}")
+set(_liteui_version_minor "${CMAKE_MATCH_1}")
+
+project(liteui VERSION ${_liteui_version_major}.${_liteui_version_minor} LANGUAGES CXX)
+
+include(GNUInstallDirs)
 
 # C is only needed on Linux, for the vendored Wayland protocol .c files.
 # Windows builds never compile any C, so don't require a C toolchain there.
@@ -158,7 +168,7 @@ else()
 
     # All ten generated files must exist: the five .c files are compiled
     # into liteui_wayland_protocols, and the five headers are what
-    # liteui.hpp includes. Checking only one would let a partial checkout
+    # the library sources include. Checking only one would let a partial checkout
     # slip through and fail later with a confusing compile/link error.
     set(LITEUI_PROTO_FILES
         xdg-shell-protocol.c
@@ -212,13 +222,16 @@ else()
             ${LITEUI_PROTO_DIR}/viewporter-protocol.c
             ${LITEUI_PROTO_DIR}/fractional-scale-protocol.c
         )
-        target_include_directories(liteui_wayland_protocols PUBLIC ${LITEUI_PROTO_DIR})
+        target_include_directories(liteui_wayland_protocols PUBLIC $<BUILD_INTERFACE:${LITEUI_PROTO_DIR}>)
         target_compile_options(liteui_wayland_protocols PRIVATE -w)
 
         target_link_libraries(liteui_platform INTERFACE liteui_wayland_protocols)
     endif()
 
-    target_link_libraries(liteui_platform INTERFACE
+    # The pkg-config imported targets are not part of any export set: the
+    # installed package (cmake/liteuiConfig.cmake.in) recreates them for the
+    # consumer, so the installed form of this link line just names them.
+    set(LITEUI_PKG_TARGETS
         PkgConfig::WAYLAND
         PkgConfig::WAYLAND_CURSOR
         PkgConfig::WAYLAND_EGL
@@ -228,8 +241,10 @@ else()
         PkgConfig::GLES
         PkgConfig::XKBCOMMON
         PkgConfig::PNG
-        PkgConfig::JPEG
-    )
+        PkgConfig::JPEG)
+    target_link_libraries(liteui_platform INTERFACE
+        "$<BUILD_INTERFACE:${LITEUI_PKG_TARGETS}>"
+        "$<INSTALL_INTERFACE:${LITEUI_PKG_TARGETS}>")
 endif()
 
 # ------------------------------------------------------------------------
@@ -290,13 +305,70 @@ else()
     )
 endif()
 
-target_include_directories(liteui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(liteui PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_include_directories(liteui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(liteui PUBLIC cxx_std_23)
 if(MSVC)
     target_compile_options(liteui PUBLIC /utf-8)
 endif()
 target_link_libraries(liteui PRIVATE liteui_platform)
+
+# ------------------------------------------------------------------------
+# Install rules and the CMake package, so that
+#
+#     find_package(liteui REQUIRED)
+#     target_link_libraries(app PRIVATE liteui::liteui)
+#
+# works against an installed copy (cmake --install <build> --prefix <dir>).
+# On by default for a top-level build, off when liteui is pulled in with
+# add_subdirectory / FetchContent (there liteui::liteui already exists).
+#
+# liteui::liteui_platform and (Linux) liteui::liteui_wayland_protocols are
+# installed too because the static library needs them at link time; they are
+# implementation details, don't link them directly.
+# ------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_liteui_install_default ON)
+else()
+    set(_liteui_install_default OFF)
+endif()
+option(LITEUI_INSTALL "Generate install rules and the liteui CMake package" ${_liteui_install_default})
+
+if(LITEUI_INSTALL)
+    include(CMakePackageConfigHelpers)
+
+    set(_liteui_install_targets liteui liteui_platform)
+    if(TARGET liteui_wayland_protocols)
+        list(APPEND _liteui_install_targets liteui_wayland_protocols)
+    endif()
+    install(TARGETS ${_liteui_install_targets}
+        EXPORT liteuiTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(DIRECTORY include/liteui DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    set(LITEUI_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/liteui)
+    install(EXPORT liteuiTargets
+        NAMESPACE liteui::
+        DESTINATION ${LITEUI_INSTALL_CMAKEDIR})
+
+    configure_package_config_file(
+        cmake/liteuiConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/liteuiConfig.cmake
+        INSTALL_DESTINATION ${LITEUI_INSTALL_CMAKEDIR})
+    # Before 1.0 a minor version bump may break the API.
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/liteuiConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/liteuiConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/liteuiConfigVersion.cmake
+        DESTINATION ${LITEUI_INSTALL_CMAKEDIR})
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+endif()
 
 # ------------------------------------------------------------------------
 # Everything below is TOP-LEVEL ONLY: projects that pull liteui in via

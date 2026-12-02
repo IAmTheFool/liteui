@@ -60,11 +60,18 @@ Tests tagged `[.]` are **hidden**: a normal run skips them, and you must name th
 
 ## How the core suite is organized
 
-The whole core suite is **one translation unit**. That is deliberate: the internals under test (`liteui_layout`, `liteui_xml`, `liteui_svg`, `liteui_pointer`, the GL canvas context, the keysym tables, ...) exist only in the `LITEUI_IMPLEMENTATION` section of `liteui.hpp`, and that section may be compiled into exactly one translation unit per program. So `tests/liteui_tests.cpp` defines `LITEUI_IMPLEMENTATION` itself and then `#include`s every test file:
+The whole core suite is **one translation unit**, linked against the `liteui` library. The internals under test (`liteui_layout`, `liteui_xml`, `liteui_svg`, `liteui_pointer`, the GL canvas context, the keysym tables, ...) are not part of the public headers, so `tests/liteui_tests.cpp` includes the library's **private headers** from `src/` (the include path comes from `liteui_add_test`'s `LITEUI_INTERNAL` option: it links `liteui::liteui` plus `liteui_internal`, which adds `src/`), and then `#include`s every test file:
 
 ```cpp
-#define LITEUI_IMPLEMENTATION
-#include "liteui.hpp"
+#include <liteui/liteui.hpp>
+
+#include "canvas/canvas_impl.hpp"        // private headers: the internals under test
+#include "clipboard/clipboard_internal.hpp"
+#include "core/layout.hpp"
+#include "core/pointer_router.hpp"
+#include "svg/svg.hpp"
+#include "svg/xml.hpp"
+// ... (see the file for the full list)
 
 #include "test_helpers.hpp"
 
@@ -199,7 +206,7 @@ TEST_CASE("linux: ...", "[platform]") { /* uses xkbKeysymToKey etc. */ }
 
 ## The test helpers
 
-`tests/test_helpers.hpp` is included once, after `liteui.hpp`, so the `liteui_*` namespaces already exist.
+`tests/test_helpers.hpp` is included once, after `liteui.hpp` and the private headers, so the `liteui_*` namespaces already exist.
 
 | Helper | Purpose |
 |---|---|
@@ -332,6 +339,7 @@ Creates a Catch2 executable named **`liteui_<name>_test`** with one CTest entry 
 | `SOURCES` | Required. The test's source files. |
 | `INCLUDES` | Extra private include directories (the core suite uses it so `test_helpers.hpp` and `cases/*.inc` resolve). |
 | `LITEUI` | Link `liteui::liteui`: include path, C++23, platform libraries, and the vendored Wayland bindings. |
+| `LITEUI_INTERNAL` | Link `liteui::liteui` **and** `liteui_internal`, which adds the library's private include path (`src/`) and the platform headers its private headers pull in, so the test can include internals such as `core/layout.hpp`. The core suite uses this. |
 | `THREADS` | Link the platform thread library. |
 | `NO_SANITIZE` | Never apply sanitizers to this test (for example, float-exact tests). |
 | `LABEL` | Adds a CTest label so `ctest -L <label>` selects the suite. |
@@ -343,7 +351,7 @@ Always applied: `cxx_std_23`, `Catch2::Catch2WithMain`, and `/utf-8` under MSVC 
 liteui_add_test(core
     SOURCES  liteui_tests.cpp test_helpers.hpp canvas_gl_mock.hpp ${LITEUI_TEST_CASES}
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}     # test_helpers.hpp, cases/*.inc
-    LITEUI)
+    LITEUI_INTERNAL)
 ```
 
 To add a suite of your own from a directory processed after the root has set up testing (an example's `CMakeLists.txt`, say):
@@ -425,7 +433,7 @@ Catch2 v3 is fetched (v3.8.1) when not installed. Install it with your package m
 Add `#include "cases/<name>.inc"` to `tests/liteui_tests.cpp`. The glob only adds it to the IDE file list.
 
 **Duplicate-symbol or "multiple definition" errors in a new test.**
-Another translation unit defined `LITEUI_IMPLEMENTATION`. The core suite must stay a single TU. Add new tests as `.inc` includes rather than separate `.cpp` files, or give a separate suite that does not need the internals its own `liteui_add_test`.
+The core suite is a single TU that includes every case file. Add new tests as `.inc` includes rather than separate `.cpp` files, or give a separate suite its own `liteui_add_test`.
 
 **`LNK2038 mismatch detected for 'annotate_vector'` (MSVC, sanitizers).**
 Mixed ASan annotation settings. The helper defines the disable macros for you; this usually means a target was sanitized without going through `liteui_add_test` / `liteui_enable_sanitizers`.
