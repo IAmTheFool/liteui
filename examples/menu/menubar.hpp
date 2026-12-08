@@ -304,11 +304,19 @@ inline void addMenuOverlay(View &root, const std::vector<Menu> &menus,
 }
 
 // Binds every item's accelerator as a global shortcut, plus Esc to close an
-// open menu. Esc is consumed even when no menu is open (shortcuts run before
-// the focused view's onKeyDown), so skip this call if you need Esc elsewhere.
+// open menu (and run `onEscape`, if given). Esc is consumed even when no menu
+// is open (shortcuts run before the focused view's onKeyDown), so skip this
+// call if you need Esc elsewhere.
 inline void installMenuShortcuts(LiteUI &ui, const std::vector<Menu> &menus,
-                                 std::shared_ptr<MenuState> st) {
-  ui.addShortcut(KeyModifiers{}, Key::Escape, [st] { st->close(); });
+                                 std::shared_ptr<MenuState> st,
+                                 std::function<void()> onEscape = {}) {
+  // Only one shortcut can own Esc, so `onEscape` lets the app dismiss its
+  // own popups (selects, dialogs) in the same press.
+  ui.addShortcut(KeyModifiers{}, Key::Escape, [st, onEscape] {
+    st->close();
+    if (onEscape)
+      onEscape();
+  });
   for (const Menu &m : menus)
     for (const MenuItem &it : m.items) {
       if (it.key == Key::Unknown || !it.action)

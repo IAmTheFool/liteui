@@ -360,7 +360,7 @@ Examples live in `examples/`. Every subdirectory with a `CMakeLists.txt` is pick
 |---|---|
 | `examples/hello` | The smallest possible program |
 | `examples/counter` | A UI split from a testable model (`counter_model.hpp`), with its own unit tests |
-| `examples/menu` | A pull-down menu bar (File / Edit / Selection / View / Help) in the top bar, with shortcuts, separators, check marks and disabled items. The reusable part is `menubar.hpp` |
+| `examples/menu` | A pull-down menu bar (File / Edit / Selection / View / Help) in the top bar, with shortcuts, separators, check marks and disabled items (`menubar.hpp`), over a page of form controls: text field, checkbox, radio, toggle, stepper, sliders, select, tabs and a confirm dialog (`inputs.hpp`) |
 | `examples/literoom` | A large application: a photo editor with adjustments, curves, color grading, LUTs, masking (including a MobileSAM-based segmenter), sidecar files, and background workers. Has its own docs and test suite |
 | `examples/others/*.cpp` | Single-file demos (code editor, paint, file explorer, text editor, SVG text, theming, ...). These are **not** part of the default CMake build |
 
