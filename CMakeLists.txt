@@ -321,7 +321,24 @@ target_link_libraries(liteui PRIVATE liteui_platform)
 option(LITEUI_CLANG_TIDY "Run clang-tidy on the liteui library sources while building" OFF)
 if(LITEUI_CLANG_TIDY)
     find_program(LITEUI_CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
-    set_target_properties(liteui PROPERTIES CXX_CLANG_TIDY "${LITEUI_CLANG_TIDY_EXE}")
+    set(LITEUI_CLANG_TIDY_COMMAND ${LITEUI_CLANG_TIDY_EXE})
+    if(MSVC)
+        # With cl.exe, CMake hands clang-tidy the cl command line and it is read
+        # in clang-cl mode. Needs clang-tidy 22 or newer: the MSVC STL in Visual
+        # Studio 2026 (14.52+) refuses to compile under an older Clang.
+        # (a) --driver-mode=cl makes clang-tidy drop the command line's own
+        #     /EHsc, and every try/throw then fails; pass it again.
+        # (b) Newer cl.exe is given /std:c++23, which clang-cl does not know.
+        #     clang-tidy ignores it and parses as an old C++ standard, so
+        #     std::span, std::expected and friends vanish. /std:c++latest is
+        #     known to clang-cl and, as an extra argument, comes last and wins.
+        # (c) Options cl.exe has and clang-cl lacks must not be errors.
+        list(APPEND LITEUI_CLANG_TIDY_COMMAND
+             --extra-arg=-Wno-unknown-warning-option
+             --extra-arg=/EHsc
+             --extra-arg=/std:c++latest)
+    endif()
+    set_target_properties(liteui PROPERTIES CXX_CLANG_TIDY "${LITEUI_CLANG_TIDY_COMMAND}")
 endif()
 
 # ------------------------------------------------------------------------

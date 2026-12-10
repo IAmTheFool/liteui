@@ -94,17 +94,26 @@ jobs:
         run: ctest --preset ${{ matrix.preset }} -LE golden
 
   clang-tidy:
-    name: Linux / clang-tidy
-    runs-on: ubuntu-latest
+    name: clang-tidy (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # Report-only: .clang-tidy sets WarningsAsErrors empty, so this job fails
     # only on a compile error. Drop continue-on-error once it should gate.
     continue-on-error: true
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Linux",   os: ubuntu-latest,  preset: clang-tidy }
+          - { name: "Windows", os: windows-latest, preset: msvc-debug-tidy }
+
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install dependencies
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -113,8 +122,31 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev \
             libpng-dev libjpeg-dev
 
-      - name: Configure
-        run: cmake --preset clang-tidy
+      - name: Set up MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      # clang-tidy from PyPI (the LLVM build, as a wheel): a fixed version that
+      # does not depend on what the runner image has installed. It must be
+      # Clang 22 or newer: the runner's MSVC STL (14.52+) refuses to compile
+      # under anything older.
+      - name: Install clang-tidy (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install clang-tidy==23.1.6
+          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          $exe = (Join-Path $scripts 'clang-tidy.exe') -replace '\\', '/'
+          "LITEUI_CLANG_TIDY_EXE=$exe" >> $env:GITHUB_ENV
+          & $exe --version
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake --preset ${{ matrix.preset }} "-DLITEUI_CLANG_TIDY_EXE=${{ env.LITEUI_CLANG_TIDY_EXE }}"
 
       - name: Build library with clang-tidy
-        run: cmake --build --preset clang-tidy --parallel
+        run: cmake --build --preset ${{ matrix.preset }} --parallel

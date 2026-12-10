@@ -93,3 +93,9 @@ CheckOptions:
     value: false
   - key: bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion
     value: false
+  # Out of memory is fatal here, not handled. Without this, every noexcept move
+  # of a std::unordered_map/deque (they allocate in MSVC's STL) and every lambda
+  # capturing a std::string is reported by bugprone-exception-escape. Names are
+  # matched unqualified.
+  - key: bugprone-exception-escape.IgnoredExceptions
+    value: 'bad_alloc,bad_array_new_length'

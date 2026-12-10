@@ -51,6 +51,18 @@
       }
     },
     {
+      "name": "msvc-debug-tidy",
+      "displayName": "MSVC Debug + clang-tidy (library only)",
+      "description": "Needs clang-tidy 22 or newer on PATH, or -DLITEUI_CLANG_TIDY_EXE=<path>",
+      "inherits": "msvc-debug",
+      "binaryDir": "${sourceDir}/build/debug-tidy",
+      "cacheVariables": {
+        "LITEUI_CLANG_TIDY": "ON",
+        "LITEUI_BUILD_TESTS": "OFF",
+        "LITEUI_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
       "name": "linux-base",
       "hidden": true,
       "generator": "Ninja",
@@ -114,6 +126,7 @@
     { "name": "gcc-debug",            "configurePreset": "gcc-debug" },
     { "name": "gcc-release",          "configurePreset": "gcc-release" },
     { "name": "gcc-debug-asan",       "configurePreset": "gcc-debug-asan" },
+    { "name": "msvc-debug-tidy",      "configurePreset": "msvc-debug-tidy", "targets": ["liteui"] },
     { "name": "clang-tidy",           "configurePreset": "clang-tidy", "targets": ["liteui"] }
   ],
   "testPresets": [
