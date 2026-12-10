@@ -20,9 +20,9 @@ void LiteUIImpl::paintScrollbars(ID2D1RenderTarget *rt, const View &v) {
     // thumb is mid-drag (so a fast drag that briefly outruns the pointer
     // doesn't make the bar vanish out from under it).
     if (v.style.scrollbarAutoHide && !v.computed.isHovered &&
-        !((scrollDrag_.mode == DragMode::VThumb ||
-           scrollDrag_.mode == DragMode::HThumb) &&
-          scrollDrag_.target == &v))
+        ((scrollDrag_.mode != DragMode::VThumb &&
+          scrollDrag_.mode != DragMode::HThumb) ||
+         scrollDrag_.target != &v))
       return;
     // Per-view override falls back to the window-wide default independently
     // for track and thumb (see Style::scrollTrackColor/scrollThumbColor).

@@ -71,7 +71,7 @@ parseUriList(const std::string &data, std::vector<std::string> *other) {
     }
     std::string rest = line.substr(5);
     std::string path;
-    if (rest.rfind("//", 0) == 0) {
+    if (rest.starts_with("//")) {
       const size_t slash = rest.find('/', 2);
       const std::string host =
           rest.substr(2, slash == std::string::npos ? std::string::npos : slash - 2);
@@ -88,7 +88,7 @@ parseUriList(const std::string &data, std::vector<std::string> *other) {
     if (cut != std::string::npos)
       path.resize(cut);
     path = percentDecode(path);
-    if (path.empty() || path[0] != '/' || path.find('\0') != std::string::npos)
+    if (path.empty() || path[0] != '/' || path.contains('\0'))
       continue;
     paths.push_back(std::move(path));
   }
@@ -276,7 +276,7 @@ bool Dispatcher::move(float x, float y) {
     return t != nullptr || (bool)windowHandler;
   }
 
-void Dispatcher::fire(View &v, const DropHandler &h, float x, float y) {
+void Dispatcher::fire(View &v, const DropHandler &h, float x, float y) const {
     DropEvent e;
     e.windowX = x;
     e.windowY = y;

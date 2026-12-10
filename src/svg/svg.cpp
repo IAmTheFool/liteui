@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <numbers>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -79,13 +81,13 @@ Mat2x3 parseTransform(const std::string &str) {
     skipSep(str, i);
     if (i < str.size() && str[i] == ')')
       ++i;
-    constexpr float kDeg2Rad = 3.14159265358979f / 180.0f;
-    if (fn == "translate" && args.size() >= 1)
+    constexpr float kDeg2Rad = std::numbers::pi_v<float> / 180.0f;
+    if (fn == "translate" && !args.empty())
       m = m.multiply(Mat2x3::translate(args[0], args.size() > 1 ? args[1] : 0));
-    else if (fn == "scale" && args.size() >= 1)
+    else if (fn == "scale" && !args.empty())
       m = m.multiply(
           Mat2x3::scaleM(args[0], args.size() > 1 ? args[1] : args[0]));
-    else if (fn == "rotate" && args.size() >= 1) {
+    else if (fn == "rotate" && !args.empty()) {
       float rad = args[0] * kDeg2Rad;
       if (args.size() >= 3) {
         m = m.multiply(Mat2x3::translate(args[1], args[2]));
@@ -93,9 +95,9 @@ Mat2x3 parseTransform(const std::string &str) {
         m = m.multiply(Mat2x3::translate(-args[1], -args[2]));
       } else
         m = m.multiply(Mat2x3::rotate(rad));
-    } else if (fn == "skewX" && args.size() >= 1)
+    } else if (fn == "skewX" && !args.empty())
       m = m.multiply(Mat2x3::skewX(args[0] * kDeg2Rad));
-    else if (fn == "skewY" && args.size() >= 1)
+    else if (fn == "skewY" && !args.empty())
       m = m.multiply(Mat2x3::skewY(args[0] * kDeg2Rad));
     else if (fn == "matrix" && args.size() >= 6)
       m = m.multiply(
@@ -164,7 +166,7 @@ bool parsePaint(const std::string &raw, Color &out) {
     return false;
   if (s[0] == '#')
     return parseHexColor(s, out);
-  if (s.compare(0, 4, "rgb(") == 0 || s.compare(0, 5, "rgba(") == 0) {
+  if (s.starts_with("rgb(") || s.starts_with("rgba(")) {
     size_t p = s.find('(');
     std::string inner = s.substr(p + 1, s.size() - p - 2);
     std::vector<float> vals;
@@ -209,7 +211,7 @@ void arcToCubics(std::vector<PathOp> &out, float x0, float y0, float rx,
   }
   rx = std::abs(rx);
   ry = std::abs(ry);
-  float phi = xAxisRotDeg * 3.14159265358979f / 180.0f;
+  float phi = xAxisRotDeg * std::numbers::pi_v<float> / 180.0f;
   float cosPhi = std::cos(phi), sinPhi = std::sin(phi);
   float dx2 = (x0 - x1) / 2.0f, dy2 = (y0 - y1) / 2.0f;
   float x1p = cosPhi * dx2 + sinPhi * dy2, y1p = -sinPhi * dx2 + cosPhi * dy2;
@@ -243,7 +245,7 @@ void arcToCubics(std::vector<PathOp> &out, float x0, float y0, float rx,
   if (sweep && dtheta < 0)
     dtheta += 6.28318530718f;
   int segCount =
-      std::max(1, (int)std::ceil(std::abs(dtheta) / (3.14159265f / 2)));
+      std::max(1, (int)std::ceil(std::abs(dtheta) / (std::numbers::pi_v<float> / 2)));
   float segAngle = dtheta / segCount, t = theta1;
   for (int i = 0; i < segCount; ++i) {
     float t2 = t + segAngle;
@@ -279,7 +281,7 @@ std::vector<PathOp> parsePathData(const std::string &d) {
   float cx = 0, cy = 0, startX = 0, startY = 0, lastCtrlX = 0, lastCtrlY = 0;
   char lastCmd = 0;
   auto isCmd = [](char c) {
-    return std::string("MmLlHhVvCcSsQqTtAaZz").find(c) != std::string::npos;
+    return std::string_view("MmLlHhVvCcSsQqTtAaZz").contains(c);
   };
   while (i < d.size()) {
     skipSep(d, i);
@@ -534,7 +536,7 @@ parseDeclarations(const std::string &block) {
       trim(k);
       trim(v);
       if (!k.empty())
-        out.push_back({k, v});
+        out.emplace_back(k, v);
     }
     if (semi == std::string::npos)
       break;
@@ -717,8 +719,8 @@ collectIds(const liteui_xml::Node &node,
 }
 
 void walk(const liteui_xml::Node &node, Mat2x3 parentTransform,
-                 InheritedStyle inherited, Document &doc, WalkContext &ctx,
-                 bool isUseTarget) {
+                 const InheritedStyle &inherited, Document &doc,
+                 WalkContext &ctx, bool isUseTarget) {
   Mat2x3 transform = parentTransform;
   auto txIt = node.attrs.find("transform");
   if (txIt != node.attrs.end())
@@ -796,7 +798,7 @@ void walk(const liteui_xml::Node &node, Mat2x3 parentTransform,
     emit(parsePathData(attrOr(node.attrs, "d")));
   else if (node.tag == "rect") {
     float rx = attrF(node.attrs, "rx"), ry = attrF(node.attrs, "ry", rx);
-    if (node.attrs.count("rx") && !node.attrs.count("ry"))
+    if (node.attrs.contains("rx") && !node.attrs.contains("ry"))
       ry = rx;
     emit(rectToOps(attrF(node.attrs, "x"), attrF(node.attrs, "y"),
                    attrF(node.attrs, "width"), attrF(node.attrs, "height"), rx,

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <utility>
@@ -263,7 +264,7 @@ void CanvasContextImpl::rect(float x, float y, float w, float h) {
   }
 
 void CanvasContextImpl::roundRect(float x, float y, float w, float h, float radius) {
-    constexpr float kPi = 3.14159265358979f;
+    constexpr float kPi = std::numbers::pi_v<float>;
     radius = std::max(0.0f, std::min(radius, std::min(w, h) / 2.0f));
     moveTo(x + radius, y);
     lineTo(x + w - radius, y);
@@ -609,7 +610,7 @@ void CanvasContextImpl::appendArc(float cx, float cy, float rx, float ry, float 
     if (std::abs(delta) < 1e-6f)
       return;
     int segCount = std::max(
-        1, static_cast<int>(std::ceil(std::abs(delta) / (3.14159265f / 2))));
+        1, static_cast<int>(std::ceil(std::abs(delta) / (std::numbers::pi_v<float> / 2))));
     float segAngle = delta / segCount;
     float ang = a0;
     for (int i = 0; i < segCount; ++i) {

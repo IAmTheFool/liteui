@@ -239,7 +239,7 @@ void placeNode(View &node, float x, float y, float w, float h) {
     mainAvail =
         std::max(mainAvail, node.computed.contentH - pad.top - pad.bottom);
 
-  size_t n = node.children.size();
+
   bool wrap = node.style.flexWrap == FlexWrap::Wrap;
   std::vector<size_t> flowIdx;
   flowIdx.reserve(node.children.size());
@@ -250,7 +250,7 @@ void placeNode(View &node, float x, float y, float w, float h) {
             Display::None)
       flowIdx.push_back(i);
   }
-  n = flowIdx.size();
+  const size_t n = flowIdx.size();
   std::vector<float> basis(n), cross(n), mMainS(n), mMainE(n), mCrossS(n),
       mCrossE(n), minMain(n), maxMain(n), marginMain(n);
 

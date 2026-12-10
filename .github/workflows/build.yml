@@ -92,3 +92,29 @@ jobs:
       # until CI-specific goldens are recorded.
       - name: Test
         run: ctest --preset ${{ matrix.preset }} -LE golden
+
+  clang-tidy:
+    name: Linux / clang-tidy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Report-only: .clang-tidy sets WarningsAsErrors empty, so this job fails
+    # only on a compile error. Drop continue-on-error once it should gate.
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build pkg-config clang clang-tidy \
+            libwayland-dev libcairo2-dev libpango1.0-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libxkbcommon-dev \
+            libpng-dev libjpeg-dev
+
+      - name: Configure
+        run: cmake --preset clang-tidy
+
+      - name: Build library with clang-tidy
+        run: cmake --build --preset clang-tidy --parallel

@@ -441,6 +441,7 @@ src/                       the implementation (private headers sit beside their 
   platform/                shared platform headers (win32_common.hpp, linux_common.hpp)
 CMakeLists.txt             the liteui library (static), install rules; tests and examples when top-level
 CMakePresets.json          msvc-* and gcc-* configure/build/test presets
+.clang-tidy                static-analysis configuration (see docs/BUILDING.md)
 cmake/                     LiteuiTests.cmake (test helpers), liteuiConfig.cmake.in (package)
 platform/wayland-protocols vendored xdg-shell / xdg-decoration / tablet-v2 / ... bindings (Linux)
 tests/                     Catch2 suite: liteui_tests.cpp + cases/*.inc; consumer/ smoke test

@@ -171,8 +171,8 @@ struct WalkContext {
 };
 
 void walk(const liteui_xml::Node &node, Mat2x3 parentTransform,
-                 InheritedStyle inherited, Document &doc, WalkContext &ctx,
-                 bool isUseTarget = false);
+                 const InheritedStyle &inherited, Document &doc,
+                 WalkContext &ctx, bool isUseTarget = false);
 
 std::optional<Document> parseString(const std::string &xml);
 

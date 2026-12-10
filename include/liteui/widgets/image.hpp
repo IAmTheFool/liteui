@@ -26,7 +26,7 @@ struct ImageState {
   std::shared_ptr<CanvasImage> pixels;
   // The canvas's damage handle (the very first paint is always a full one).
   std::shared_ptr<CanvasDamage> damage = std::make_shared<CanvasDamage>();
-  void markDirty() { damage->invalidate(DirtyRect::everything()); }
+  void markDirty() const { damage->invalidate(DirtyRect::everything()); }
   // High-precision source (Image::hdrSource): the buffer last seen, and the
   // RGBA8 display copy in `pixels` derived from it. Replaced display copies
   // stay in `retired` until the next paint has drawn the new one, so a new

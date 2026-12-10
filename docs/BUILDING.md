@@ -15,6 +15,7 @@ This guide covers building the LiteUI examples and tests from a checkout, and bu
 - [Profiling build](#profiling-build)
 - [Using LiteUI in your own project](#using-liteui-in-your-own-project)
 - [Wayland protocol bindings](#wayland-protocol-bindings)
+- [Static analysis (clang-tidy)](#static-analysis-clang-tidy)
 - [Troubleshooting](#troubleshooting)
 
 ## Requirements
@@ -378,6 +379,20 @@ All six files must exist. If any is missing, configuration behaves like this:
 | They are not available | A **fatal error** that tells you which files are missing and which packages to install. |
 
 Windows never needs any of this.
+
+## Static analysis (clang-tidy)
+
+The repository has a [`.clang-tidy`](../.clang-tidy) at its root. It enables the correctness, performance and portability checks (`bugprone-*`, `clang-analyzer-*`, `concurrency-*`, `misc-*`, `performance-*`, `portability-*`) and the `modernize-*` and `readability-*` checks that find real problems, and switches off the pure style checks that contradict how the code is written on purpose. Findings are warnings, not errors. clang-tidy reads the build's compile commands:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+clang-tidy -p build src/core/layout.cpp
+
+# the whole Linux library (the file filter is the same split as in "Without CMake"):
+clang-tidy -p build $(find src -name '*.cpp' | grep -v -E 'win32|dwrite|codec_wic|d2d')
+```
+
+Only the library's own headers (`include/liteui/` and `src/`) are diagnosed, not system headers or the vendored Wayland bindings. Run it on the platform whose sources you are checking: the compile database only lists that platform's files.
 
 ## Troubleshooting
 

@@ -1,0 +1,95 @@
+---
+# clang-tidy configuration for liteui.
+#
+#   cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+#   clang-tidy -p build src/core/layout.cpp
+#
+# The check set is deliberately a signal-over-style selection: correctness
+# (bugprone, clang-analyzer, concurrency), performance and portability checks,
+# plus the modernize/readability checks that find real problems. Pure style
+# checks are off because they contradict how this code base is written on
+# purpose: braceless one-line ifs, public-data structs, C-style fprintf for
+# diagnostics, GL/Wayland callbacks and ids, recursion over the view tree, and
+# int/size_t to float arithmetic in layout and pixel code.
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  concurrency-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  modernize-*,
+  readability-container-contains,
+  readability-container-size-empty,
+  readability-duplicate-include,
+  readability-inconsistent-declaration-parameter-name,
+  readability-make-member-function-const,
+  readability-redundant-declaration,
+  readability-redundant-member-init,
+  readability-redundant-string-init,
+  readability-simplify-boolean-expr,
+  readability-static-accessed-through-instance,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-assignment-in-selection-statement,
+  -bugprone-casting-through-void,
+  -bugprone-derived-method-shadowing-base-method,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -clang-analyzer-optin.performance.Padding,
+  -concurrency-mt-unsafe,
+  -misc-const-correctness,
+  -misc-include-cleaner,
+  -misc-no-recursion,
+  -misc-non-private-member-variables-in-classes,
+  -modernize-avoid-c-arrays,
+  -modernize-concat-nested-namespaces,
+  -modernize-macro-to-enum,
+  -modernize-use-designated-initializers,
+  -modernize-use-equals-delete,
+  -modernize-avoid-c-style-cast,
+  -modernize-avoid-setjmp-longjmp,
+  -modernize-use-nodiscard,
+  -modernize-use-std-print,
+  -modernize-use-trailing-return-type,
+  -performance-enum-size,
+  -modernize-use-scoped-lock,
+  -performance-no-int-to-ptr,
+  -portability-avoid-pragma-once
+
+# Findings are reported, not fatal: turn individual checks into errors here
+# (WarningsAsErrors: 'bugprone-use-after-move,...') once the tree is clean for them.
+WarningsAsErrors: ''
+
+# Diagnose the library's own headers (public and private) and nothing else:
+# not the system headers, not the vendored Wayland protocol bindings.
+# Matches both / and \ so it works with Windows paths too.
+HeaderFilterRegex: '.*[/\\](include[/\\]liteui|src)[/\\].*\.hpp$'
+SystemHeaders: false
+
+FormatStyle: none
+
+CheckOptions:
+  # Public data members and plain structs are the design (Style, View, Text, ...),
+  # so only complain about the check's real target: a class with a vtable
+  # or invariants that exposes its fields.
+  - key: misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic
+    value: true
+  # Tune the noisy modernize checks.
+  - key: modernize-use-auto.MinTypeNameLength
+    value: 8
+  - key: modernize-loop-convert.MinConfidence
+    value: reasonable
+  - key: modernize-use-default-member-init.UseAssignment
+    value: true
+  - key: performance-unnecessary-value-param.AllowedTypes
+    value: 'PointerCallback;DropHandler;PointerHandler;WheelHandler;Dynamic'
+  # Layout and pixel code mixes int / size_t / float constantly and on purpose;
+  # keep only the narrowing that loses information the code did not ask for.
+  - key: bugprone-narrowing-conversions.WarnOnIntegerNarrowingConversion
+    value: false
+  - key: bugprone-narrowing-conversions.WarnOnIntegerToFloatingPointNarrowingConversion
+    value: false
+  - key: bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion
+    value: false

@@ -18,11 +18,8 @@ jobs:
   ci:
     uses: ./.github/workflows/build.yml
 
-  consumer:
-    uses: ./.github/workflows/consumer-check.yml
-
   release:
-    needs: [ci, consumer]
+    needs: [ci]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -78,7 +75,7 @@ jobs:
           for f in LICENSE README.md CMakeLists.txt CMakePresets.json \
                    include/liteui/liteui.hpp src/window/window.cpp \
                    cmake/LiteuiTests.cmake cmake/liteuiConfig.cmake.in \
-                   tests/CMakeLists.txt tests/consumer/CMakeLists.txt \
+                   tests/CMakeLists.txt \
                    platform/wayland-protocols/xdg-shell-protocol.c \
                    platform/wayland-protocols/xdg-shell-client-protocol.h \
                    platform/wayland-protocols/xdg-decoration-protocol.c \

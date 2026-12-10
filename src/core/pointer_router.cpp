@@ -35,23 +35,23 @@ void collectAbsolutes(const View &v, std::vector<AbsoluteEntry> &out,
 }
 
 void sortAbsolutes(std::vector<AbsoluteEntry> &absolutes) {
-  std::stable_sort(absolutes.begin(), absolutes.end(),
-                   [](const AbsoluteEntry &a, const AbsoluteEntry &b) {
-                     int za = resolveDynamic(a.view->style.zIndex,
-                                             a.view->computed.resolvedZIndex);
-                     int zb = resolveDynamic(b.view->style.zIndex,
-                                             b.view->computed.resolvedZIndex);
-                     if (za != zb)
-                       return za < zb;
-                     return a.order < b.order;
-                   });
+  std::ranges::stable_sort(
+      absolutes, [](const AbsoluteEntry &a, const AbsoluteEntry &b) {
+        int za = resolveDynamic(a.view->style.zIndex,
+                                a.view->computed.resolvedZIndex);
+        int zb = resolveDynamic(b.view->style.zIndex,
+                                b.view->computed.resolvedZIndex);
+        if (za != zb)
+          return za < zb;
+        return a.order < b.order;
+      });
 }
 
 void Router::invalidate() {
     ++generation_;
     for (auto &p : pointers_) {
-      for (int i = 0; i < 3; ++i)
-        p->pressed[i] = nullptr;
+      for (auto &slot : p->pressed)
+        slot = nullptr;
       p->captured = nullptr;
       p->captureChain.clear();
       p->downMask = 0;
@@ -238,8 +238,8 @@ void Router::cancelPointer(uint32_t id) {
     if (!stp)
       return;
     PointerState &st = *stp;
-    for (int i = 0; i < 3; ++i)
-      st.pressed[i] = nullptr;
+    for (auto &slot : st.pressed)
+      slot = nullptr;
     st.held = 0;
     st.downMask = 0;
     cancelCapture(st);
@@ -364,7 +364,7 @@ bool Router::pathTo(View &v, const View *target, std::vector<View *> &out) {
   }
 
 bool Router::bubble(const std::vector<View *> &chain, PointerEvent e,
-              PointerHandler View::*h, uint64_t gen, bool filter) {
+              PointerHandler View::*h, uint64_t gen, bool filter) const {
     bool ran = false;
     for (View *v : chain) {
       if (!(v->*h) || (filter && isDisabled(*v)))

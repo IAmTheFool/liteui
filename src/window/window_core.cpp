@@ -4,6 +4,7 @@
 // bookkeeping, change detection).
 
 #include "window/window_impl.hpp"
+#include <ranges>
 
 void LiteUIImpl::handleCloseRequested() {
     if (onCloseRequest_)
@@ -83,12 +84,12 @@ LiteUIImpl::ScrollPress LiteUIImpl::resolveScrollTarget(View &v, float x, float 
                              ? clip.intersect(v.computed.x, v.computed.y,
                                               v.computed.w, v.computed.h)
                              : clip;
-    for (auto it = v.children.rbegin(); it != v.children.rend(); ++it) {
-      if (it->style.position == Position::Absolute ||
-          resolveDynamic(it->style.display, it->computed.resolvedDisplay) ==
+    for (auto &child : std::views::reverse(v.children)) {
+      if (child.style.position == Position::Absolute ||
+          resolveDynamic(child.style.display, child.computed.resolvedDisplay) ==
               Display::None)
         continue;
-      ScrollPress r = resolveScrollTarget(*it, x, y, childClip);
+      ScrollPress r = resolveScrollTarget(child, x, y, childClip);
       if (r.kind != ScrollHit::None)
         return r;
     }

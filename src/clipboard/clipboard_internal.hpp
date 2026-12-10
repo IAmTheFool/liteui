@@ -12,7 +12,6 @@
 #include "liteui/widgets/text.hpp"
 #include "core/drop.hpp"
 #include "liteui/platform/clipboard.hpp"
-#include "core/drop.hpp"
 
 #if defined(_WIN32)
 #include "platform/win32_common.hpp"

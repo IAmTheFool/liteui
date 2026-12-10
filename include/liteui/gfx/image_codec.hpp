@@ -49,14 +49,14 @@ float linearToSrgb(float linear);
 //                        Float destinations keep the values (RGBA16F rounds
 //                        to half precision and overflows to inf past 65504).
 // Converting an image into itself is a no-op (it already has that format).
-bool convertImage(const ImageBuffer &source, ImageBuffer &destination);
+bool convertImage(const ImageBuffer &src, ImageBuffer &dst);
 
-// Display-ready RGBA8 copy of `source` as a CanvasImage: RGBA8 buffers are
+// Display-ready RGBA8 copy of `src` as a CanvasImage: RGBA8 buffers are
 // copied as-is (padding dropped); RGBA32F buffers are treated as linear
 // light and sRGB-encoded with clamping (no tone mapping). nullopt if the
 // buffer is invalid/unsupported or too large for CanvasImage's int sizes.
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &source);
-std::optional<CanvasImage> toCanvasImage(const ImageBuffer &source,
+std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src);
+std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src,
                                          const DisplaySettings &settings);
 
 // Display adapter: an RGBA8 image ready for the existing paint path.
@@ -66,9 +66,9 @@ std::optional<CanvasImage> toCanvasImage(const ImageBuffer &source,
 //  - RGBA8_UNORM: already display-referred, copied unchanged (padding
 //    dropped) whatever the settings; convert to RGBA32_FLOAT first with
 //    convertImage if you want to apply exposure to an 8-bit image.
-// nullopt if `source` is invalid or its format unsupported.
+// nullopt if `src` is invalid or its format unsupported.
 std::optional<ImageBuffer>
-makeDisplayImage(const ImageBuffer &source,
+makeDisplayImage(const ImageBuffer &src,
                  const DisplaySettings &settings = {});
 // Rows are processed in small chunks (no full-size float copy), so an
 // RGBA16_FLOAT photo is displayed without ever doubling its memory.
@@ -84,7 +84,7 @@ struct ImageRect {
 // tiled / viewport-only rendering of large photos: the result is bit-for-
 // bit what the matching crop of the full display image would be. nullopt
 // if the region does not lie inside the source.
-std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &source,
+std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &src,
                                             const DisplaySettings &settings,
                                             const ImageRect &region);
 
@@ -94,7 +94,7 @@ std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &source,
 // pixels don't darken edges (a block of fully transparent pixels gets rgb
 // 0). Output is ceil(w/factor) x ceil(h/factor) in the SAME format as the
 // source. factor 1 copies; factor 0 or an invalid source gives nullopt.
-std::optional<ImageBuffer> downscaleImage(const ImageBuffer &source,
+std::optional<ImageBuffer> downscaleImage(const ImageBuffer &src,
                                           uint32_t factor);
 
 // ---- Image files <-> ImageBuffer, 8- and 16-bit ---------------------------

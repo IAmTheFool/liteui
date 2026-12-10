@@ -201,7 +201,7 @@ public:
     std::function<void()> n;
     {
       std::lock_guard<std::mutex> lk(m_);
-      std::fill(px_.begin(), px_.end(), uint8_t(0));
+      std::ranges::fill(px_, uint8_t(0));
       recordLocked({0, 0, w_, h_});
       n = notify_;
     }

@@ -19,7 +19,8 @@
         "rhs": "Windows"
       },
       "cacheVariables": {
-        "CMAKE_CXX_COMPILER": "cl.exe"
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
     {
@@ -60,7 +61,8 @@
       },
       "cacheVariables": {
         "CMAKE_C_COMPILER": "gcc",
-        "CMAKE_CXX_COMPILER": "g++"
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
     {
@@ -89,6 +91,20 @@
       "cacheVariables": {
         "LITEUI_SANITIZE": "ON"
       }
+    },
+    {
+      "name": "clang-tidy",
+      "displayName": "Clang + clang-tidy (library only)",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/build/tidy",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LITEUI_CLANG_TIDY": "ON",
+        "LITEUI_BUILD_TESTS": "OFF",
+        "LITEUI_BUILD_EXAMPLES": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -97,7 +113,8 @@
     { "name": "msvc-debug-asan",      "configurePreset": "msvc-debug-asan" },
     { "name": "gcc-debug",            "configurePreset": "gcc-debug" },
     { "name": "gcc-release",          "configurePreset": "gcc-release" },
-    { "name": "gcc-debug-asan",       "configurePreset": "gcc-debug-asan" }
+    { "name": "gcc-debug-asan",       "configurePreset": "gcc-debug-asan" },
+    { "name": "clang-tidy",           "configurePreset": "clang-tidy", "targets": ["liteui"] }
   ],
   "testPresets": [
     {

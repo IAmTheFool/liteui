@@ -51,8 +51,9 @@ struct ImageBuffer {
                                            PixelFormat f, size_t stride = 0) {
     if (!isStorageSupported(f))
       return std::nullopt;
+    const auto minRow = minimumRowBytes(w, f);
     const auto total = imageByteSize(w, h, f, stride);
-    if (!total)
+    if (!minRow || !total)
       return std::nullopt;
     ImageBuffer b;
     try {
@@ -63,7 +64,7 @@ struct ImageBuffer {
     b.width = w;
     b.height = h;
     b.format = f;
-    b.rowStride = stride ? stride : *minimumRowBytes(w, f);
+    b.rowStride = stride ? stride : *minRow;
     return b;
   }
 
@@ -144,6 +145,9 @@ struct ImageBuffer {
       for (int i = 0; i < 4; ++i) {
         float v = in[i];
         v = (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
+        // v is clamped to [0,1] above, so +0.5f then truncation is correct
+        // rounding.
+        // NOLINTNEXTLINE(bugprone-incorrect-roundings)
         p[i] = static_cast<std::byte>(static_cast<uint8_t>(v * 255.0f + 0.5f));
       }
       break;
@@ -152,6 +156,9 @@ struct ImageBuffer {
       for (int i = 0; i < 4; ++i) {
         float v = in[i];
         v = (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
+        // v is clamped to [0,1] above, so +0.5f then truncation is correct
+        // rounding.
+        // NOLINTNEXTLINE(bugprone-incorrect-roundings)
         v16[i] = static_cast<uint16_t>(v * 65535.0f + 0.5f);
       }
       std::memcpy(p, v16, sizeof v16);

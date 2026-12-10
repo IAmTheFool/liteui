@@ -51,9 +51,7 @@ bool copyBufferInto(const ImageBuffer &b, bool to8bit,
 } // namespace codec_detail
 } // namespace liteui_image
 
-#if defined(_WIN32)
-namespace liteui_image {
-namespace codec_detail {
+// WIC backend notes (the backend functions are declared above).
 // Decodes straight into the caller's memory (see decodeFileInto), so a picture
 // is never held twice. The pixels come through a format converter to
 // straight-alpha RGBA: 32bppRGBA for 8-bit files, 64bppRGBA (16-bit UNORM per
@@ -67,34 +65,6 @@ namespace codec_detail {
 //     would do for 64bppRGBA -> 32bppRGBA.
 // What WIC itself caches inside the decoder (e.g. an interlaced PNG) is outside
 // our control and not counted here.
-bool decodeBackendInto(const uint8_t *data, size_t size,
-                              const ImageInfo &info, bool to8bit,
-                              const ImageAllocFn &alloc, std::string *err);
-
-bool encodePngBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                             const PngEncodeOptions &opt, std::string *err);
-
 // JPEG: the colour is packed straight into a 24bpp BGR WIC bitmap (alpha
 // already flattened or dropped by packRowRgb), so there is one copy of the
 // picture, not two, and no format converter is needed.
-bool encodeJpegBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                              const JpegEncodeOptions &opt, std::string *err);
-} // namespace codec_detail
-} // namespace liteui_image
-#endif // _WIN32
-
-#if !defined(_WIN32)
-namespace liteui_image {
-namespace codec_detail {
-bool decodeBackendInto(const uint8_t *data, size_t size,
-                              const ImageInfo &info, bool to8bit,
-                              const ImageAllocFn &alloc, std::string *err);
-
-bool encodePngBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                             const PngEncodeOptions &opt, std::string *err);
-
-bool encodeJpegBackend(std::vector<uint8_t> &out, const ImageBuffer &img,
-                              const JpegEncodeOptions &opt, std::string *err);
-} // namespace codec_detail
-} // namespace liteui_image
-#endif // !_WIN32

@@ -20,7 +20,7 @@ struct TextInputState {
   bool blinkOn = true;
   // The canvas's damage handle (the very first paint is always a full one).
   std::shared_ptr<CanvasDamage> damage = std::make_shared<CanvasDamage>();
-  void markDirty() { damage->invalidate(DirtyRect::everything()); }
+  void markDirty() const { damage->invalidate(DirtyRect::everything()); }
   int blinkTimerHandle = -1;
   float scrollOffset = 0.0f;
   bool requestFocus = false;

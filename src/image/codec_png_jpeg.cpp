@@ -192,7 +192,7 @@ inline bool decodePngInto(const uint8_t *data, size_t size,
     for (png_uint_32 y = 0; y < h; ++y) {
       uint8_t *p = reinterpret_cast<uint8_t *>(dst + static_cast<size_t>(y) * w * bpp);
       for (size_t i = 0; i < samples; ++i, p += 2) {
-        const uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]);
+        const auto v = static_cast<uint16_t>((p[0] << 8) | p[1]);
         std::memcpy(p, &v, 2);
       }
     }
@@ -245,6 +245,8 @@ inline bool decodeJpegInto(const uint8_t *data, size_t size,
   }
   row.resize(static_cast<size_t>(w) * channels);
   unsigned char *rowPtr = row.data();
+  // libjpeg advances output_scanline inside jpeg_read_scanlines().
+  // NOLINTNEXTLINE(bugprone-infinite-loop)
   while (cinfo.output_scanline < cinfo.output_height) {
     const int y = static_cast<int>(cinfo.output_scanline);
     jpeg_read_scanlines(&cinfo, &rowPtr, 1);

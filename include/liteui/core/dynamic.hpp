@@ -15,8 +15,13 @@ template <class T>
 inline const T &resolveDynamic(const Dynamic<T> &field, const T &cache) {
   if (auto *v = std::get_if<T>(&field))
     return *v;
-  return cache;
+  return cache; // NOLINT(bugprone-return-const-ref-from-parameter)
 }
+
+// The result may alias `cache`, so a temporary there would dangle as soon as
+// the full expression ends. Reject it at compile time.
+template <class T>
+const T &resolveDynamic(const Dynamic<T> &, T &&) = delete;
 
 // For a Dynamic<> field built from a source that's inherently never a
 // callback (Canvas::setFont's plain params, a TextInput's

@@ -315,6 +315,15 @@ if(MSVC)
 endif()
 target_link_libraries(liteui PRIVATE liteui_platform)
 
+# clang-tidy while compiling the library (uses the repo's .clang-tidy). Applied
+# to the liteui target only, so Catch2, the examples and the vendored Wayland
+# bindings are not analysed. Findings are warnings (see WarningsAsErrors there).
+option(LITEUI_CLANG_TIDY "Run clang-tidy on the liteui library sources while building" OFF)
+if(LITEUI_CLANG_TIDY)
+    find_program(LITEUI_CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
+    set_target_properties(liteui PROPERTIES CXX_CLANG_TIDY "${LITEUI_CLANG_TIDY_EXE}")
+endif()
+
 # ------------------------------------------------------------------------
 # Install rules and the CMake package, so that
 #

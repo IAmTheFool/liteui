@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <vector>
@@ -95,7 +96,7 @@ public:
   }
   void rotate(float radians) {
     transform_ =
-        D2D1::Matrix3x2F::Rotation(radians * 180.0f / 3.14159265358979f) *
+        D2D1::Matrix3x2F::Rotation(radians * 180.0f / std::numbers::pi_v<float>) *
         transform_;
   }
   void scale(float sx, float sy) {

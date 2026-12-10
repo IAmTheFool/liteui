@@ -6,7 +6,9 @@
 
 #include "window/window_impl.hpp"
 
-static LiteUI *liteui_currentFacade_ = nullptr;
+namespace {
+LiteUI *liteui_currentFacade_ = nullptr;
+} // namespace
 
 LiteUI::LiteUI(const std::string &title, int width, int height,
                bool hideTitlebar)

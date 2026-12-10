@@ -10,7 +10,6 @@
 #include <string>
 #include <vector>
 #include "liteui/core/color.hpp"
-#include "liteui/gfx/canvas_context.hpp"
 #include "liteui/gfx/canvas_image.hpp"
 #include "liteui/gfx/canvas_texture.hpp"
 #include "liteui/gfx/canvas_types.hpp"

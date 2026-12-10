@@ -35,13 +35,15 @@ View View::toView(Svg s) {
   v.style = std::move(s.style);
   v.isCanvas = true;
 
-  if (doc->has_value()) {
+  const std::optional<liteui_svg::Document> &parsed = *doc;
+  if (parsed.has_value()) {
+    const liteui_svg::Document &d = *parsed;
     if (std::get_if<Size>(&v.style.width) &&
         std::get<Size>(v.style.width).kind == Size::Kind::Fit)
-      v.style.width = Size::pixel((*doc)->width);
+      v.style.width = Size::pixel(d.width);
     if (std::get_if<Size>(&v.style.height) &&
         std::get<Size>(v.style.height).kind == Size::Kind::Fit)
-      v.style.height = Size::pixel((*doc)->height);
+      v.style.height = Size::pixel(d.height);
   }
 
   ObjectFit fit = s.fit;
@@ -134,5 +136,5 @@ View View::toView(Svg s) {
     }
     ctx.restore();
   };
-  return v;
+  return v; // NOLINT(clang-analyzer-core.StackAddressEscape)
 }

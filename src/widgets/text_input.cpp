@@ -188,11 +188,9 @@ View View::toView(TextInput ti) {
       std::string clip = liteui_clipboard::getTextWithFallback();
       // single-line field: strip line breaks, and keep ASCII-only to match
       // this widget's byte-offset cursor (see note below)
-      clip.erase(std::remove_if(clip.begin(), clip.end(),
-                                [](unsigned char c) {
-                                  return c == '\n' || c == '\r' || c >= 0x80;
-                                }),
-                 clip.end());
+      std::erase_if(clip, [](unsigned char c) {
+        return c == '\n' || c == '\r' || c >= 0x80;
+      });
       if (clip.empty())
         return;
       state->text.insert(state->cursor, clip);
@@ -219,5 +217,5 @@ View View::toView(TextInput ti) {
     }
   };
 
-  return v;
+  return v; // NOLINT(clang-analyzer-core.StackAddressEscape)
 }

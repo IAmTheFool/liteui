@@ -680,7 +680,7 @@ private:
 
   // Converts our own Color into the D2D1::ColorF Direct2D brushes want.
   static D2D1::ColorF toD2DColor(Color c) {
-    return D2D1::ColorF(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
+    return {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
   }
 
   // Draws a filled rectangle in one shot: create brush, fill, release.

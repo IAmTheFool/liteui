@@ -403,7 +403,7 @@ LRESULT CALLBACK LiteUIImpl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     // as a high/low surrogate pair across two messages.
     case WM_CHAR: {
       if (self) {
-        uint32_t cu = static_cast<uint32_t>(wp);
+        auto cu = static_cast<uint32_t>(wp);
         static uint32_t pendingHighSurrogate = 0;
         if (cu >= 0xD800 && cu <= 0xDBFF) {
           pendingHighSurrogate = cu;
@@ -581,6 +581,8 @@ LRESULT CALLBACK LiteUIImpl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
       PostQuitMessage(0);
       // Indicate this message was fully handled.
       return 0;
+    default:
+      break;
     }
     // Any message not explicitly handled above falls through to Windows'
     // default behavior.

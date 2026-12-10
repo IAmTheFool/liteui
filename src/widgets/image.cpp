@@ -156,7 +156,7 @@ View View::toView(Image img) {
     if (sourceFn) {
       std::shared_ptr<CanvasImage> next = sourceFn();
       if (next != state->pixels) {
-        state->pixels = next;
+        state->pixels = std::move(next);
         state->markDirty();
         if (state->pixels && onLoad)
           onLoad(state->pixels->width, state->pixels->height);
@@ -215,5 +215,5 @@ View View::toView(Image img) {
     state->retired.clear(); // the backend cache now refers to `im`
   };
 
-  return v;
+  return v; // NOLINT(clang-analyzer-core.StackAddressEscape)
 }

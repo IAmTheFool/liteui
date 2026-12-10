@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <vector>
 #include "liteui/core/dynamic.hpp"
 #include "liteui/core/events.hpp"
@@ -288,9 +289,9 @@ private:
     absolutes_.clear();
     collectAbsolutes(*root, absolutes_);
     sortAbsolutes(absolutes_);
-    for (auto it = absolutes_.rbegin(); it != absolutes_.rend(); ++it) {
-      View &av = const_cast<View &>(*it->view);
-      if (walk(av, x, y, it->clip, pred, out)) {
+    for (const auto &entry : std::views::reverse(absolutes_)) {
+      View &av = const_cast<View &>(*entry.view);
+      if (walk(av, x, y, entry.clip, pred, out)) {
         // An absolute view bubbles to its parent in the tree (like the DOM).
         ancestors_.clear();
         ancestorsOf(av, ancestors_);
@@ -320,12 +321,12 @@ private:
                                               v.computed.w, v.computed.h)
                              : clip;
     bool found = false;
-    for (auto it = v.children.rbegin(); it != v.children.rend(); ++it) {
-      if (it->style.position == Position::Absolute ||
-          resolveDynamic(it->style.display, it->computed.resolvedDisplay) ==
+    for (auto &child : std::views::reverse(v.children)) {
+      if (child.style.position == Position::Absolute ||
+          resolveDynamic(child.style.display, child.computed.resolvedDisplay) ==
               Display::None)
         continue;
-      if (walk(*it, x, y, childClip, pred, out)) {
+      if (walk(child, x, y, childClip, pred, out)) {
         found = true;
         break;
       }
@@ -338,7 +339,7 @@ private:
   }
 
   // Appends target's ancestors (parent first, root last) to `out`.
-  bool ancestorsOf(View &target, std::vector<View *> &out) {
+  bool ancestorsOf(View &target, std::vector<View *> &out) const {
     return root && pathTo(*root, &target, out);
   }
   static bool pathTo(View &v, const View *target, std::vector<View *> &out);
@@ -348,7 +349,7 @@ private:
   // Returns whether any handler ran. `filter` is for capture chains, which
   // (unlike hit chains) were not filtered for disabled views when built.
   bool bubble(const std::vector<View *> &chain, PointerEvent e,
-              PointerHandler View::*h, uint64_t gen, bool filter);
+              PointerHandler View::*h, uint64_t gen, bool filter) const;
 
   // Counts consecutive clicks on the same view by the same KIND of pointer
   // (DOM's `detail`). Kept per type rather than per pointer: each finger

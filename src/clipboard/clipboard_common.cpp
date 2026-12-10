@@ -191,7 +191,7 @@ bool parseDib(const uint8_t *d, size_t size, CanvasImage &out) {
   if (comp != BI_RGB_ && !bitfields)
     return false;
   const bool topDown = hRaw < 0;
-  const uint64_t w = static_cast<uint64_t>(wRaw);
+  const auto w = static_cast<uint64_t>(wRaw);
   const uint64_t h = topDown ? static_cast<uint64_t>(-static_cast<int64_t>(hRaw))
                              : static_cast<uint64_t>(hRaw);
   if (w > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||

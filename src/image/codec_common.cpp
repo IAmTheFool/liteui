@@ -585,7 +585,7 @@ inline std::optional<CanvasImage> decodeToCanvas(Run &&run, std::string *err) {
   std::optional<CanvasImage> img;
   bool tooLarge = false;
   auto alloc = [&](uint32_t w, uint32_t h, PixelFormat f) -> std::byte * {
-    constexpr uint32_t kMax =
+    constexpr auto kMax =
         static_cast<uint32_t>(std::numeric_limits<int>::max());
     if (f != PixelFormat::RGBA8_UNORM)
       return nullptr;
@@ -699,18 +699,18 @@ bool encodeJpeg(const std::string &path, const ImageBuffer &image, int quality,
 } // namespace liteui_image
 
 namespace liteui_image {
-float srgbToLinear(float v) {
-  const float a = std::fabs(v);
+float srgbToLinear(float encoded) {
+  const float a = std::fabs(encoded);
   const float r =
       a <= 0.04045f ? a / 12.92f : std::pow((a + 0.055f) / 1.055f, 2.4f);
-  return std::copysign(r, v);
+  return std::copysign(r, encoded);
 }
 
-float linearToSrgb(float v) {
-  const float a = std::fabs(v);
+float linearToSrgb(float linear) {
+  const float a = std::fabs(linear);
   const float r =
       a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f;
-  return std::copysign(r, v);
+  return std::copysign(r, linear);
 }
 } // namespace liteui_image
 
@@ -767,7 +767,7 @@ inline const float *srgbEncodeTable() {
 // `v` must already be in 0..1 (see clamp01).
 inline float encodeFast(const float *table, float v) {
   const float t = v * static_cast<float>(kEncodeSteps);
-  const uint32_t i = static_cast<uint32_t>(t);
+  const auto i = static_cast<uint32_t>(t);
   if (i >= kEncodeSteps)
     return table[kEncodeSteps];
   const float f = t - static_cast<float>(i);
@@ -779,9 +779,13 @@ inline float clamp01(float v) {
   return (v != v) ? 0.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v));
 }
 inline uint8_t quantize8(float v) {
+  // clamp01 bounds v to [0,1], so +0.5f then truncation rounds correctly.
+  // NOLINTNEXTLINE(bugprone-incorrect-roundings)
   return static_cast<uint8_t>(clamp01(v) * 255.0f + 0.5f);
 }
 inline uint16_t quantize16(float v) {
+  // clamp01 bounds v to [0,1], so +0.5f then truncation rounds correctly.
+  // NOLINTNEXTLINE(bugprone-incorrect-roundings)
   return static_cast<uint16_t>(clamp01(v) * 65535.0f + 0.5f);
 }
 
@@ -986,7 +990,8 @@ bool convertImage(const ImageBuffer &src, ImageBuffer &dst) {
 
   const bool rescale =
       src.format != to && detail::isUnorm(src.format) && detail::isUnorm(to);
-  const size_t rowBytes = *minimumRowBytes(src.width, to);
+  // `out` was created packed (stride 0), so its stride is one minimal row.
+  const size_t rowBytes = out->rowStride;
   float buf[detail::kChunk * 4];
   for (uint32_t y = 0; y < src.height; ++y) {
     const std::byte *s =
@@ -999,7 +1004,7 @@ bool convertImage(const ImageBuffer &src, ImageBuffer &dst) {
       if (to == PixelFormat::RGBA16_UNORM) // 8 -> 16: exact x257
       {
         for (size_t i = 0; i < count; ++i) {
-          const uint16_t v =
+          const auto v =
               static_cast<uint16_t>(static_cast<uint8_t>(s[i]) * 257u);
           std::memcpy(d + i * 2, &v, 2);
         }
@@ -1025,13 +1030,13 @@ bool convertImage(const ImageBuffer &src, ImageBuffer &dst) {
 
 std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &src,
                                             const DisplaySettings &settings,
-                                            const ImageRect &r) {
+                                            const ImageRect &region) {
   if (!src.valid())
     return std::nullopt;
-  if (r.x > src.width || r.width > src.width - r.x || r.y > src.height ||
-      r.height > src.height - r.y)
+  if (region.x > src.width || region.width > src.width - region.x ||
+      region.y > src.height || region.height > src.height - region.y)
     return std::nullopt;
-  return detail::displayRegion(src, r, settings);
+  return detail::displayRegion(src, region, settings);
 }
 
 std::optional<ImageBuffer> makeDisplayImage(const ImageBuffer &src,
@@ -1051,9 +1056,9 @@ std::optional<ImageBuffer> downscaleImage(const ImageBuffer &src,
       return std::nullopt;
     return out;
   }
-  const uint32_t nw =
+  const auto nw =
       static_cast<uint32_t>((uint64_t{src.width} + factor - 1) / factor);
-  const uint32_t nh =
+  const auto nh =
       static_cast<uint32_t>((uint64_t{src.height} + factor - 1) / factor);
   auto out = ImageBuffer::create(nw, nh, src.format);
   if (!out)
@@ -1063,9 +1068,9 @@ std::optional<ImageBuffer> downscaleImage(const ImageBuffer &src,
   std::vector<float> outRow(static_cast<size_t>(nw) * 4);
   float buf[detail::kChunk * 4];
   for (uint32_t oy = 0; oy < nh; ++oy) {
-    std::fill(acc.begin(), acc.end(), 0.0);
+    std::ranges::fill(acc, 0.0);
     const uint32_t sy0 = oy * factor;
-    const uint32_t sy1 = static_cast<uint32_t>(
+    const auto sy1 = static_cast<uint32_t>(
         std::min<uint64_t>(src.height, uint64_t{sy0} + factor));
     for (uint32_t sy = sy0; sy < sy1; ++sy)
       for (uint32_t x0 = 0; x0 < src.width; x0 += detail::kChunk) {
@@ -1105,7 +1110,7 @@ std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src) {
 
 std::optional<CanvasImage> toCanvasImage(const ImageBuffer &src,
                                          const DisplaySettings &settings) {
-  constexpr uint32_t kMaxDim =
+  constexpr auto kMaxDim =
       static_cast<uint32_t>(std::numeric_limits<int>::max());
   if (src.width > kMaxDim || src.height > kMaxDim)
     return std::nullopt;

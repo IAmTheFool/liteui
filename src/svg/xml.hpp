@@ -21,7 +21,7 @@
 // different Node design (e.g. a single ordered vector of variant
 // text/element children).
 namespace liteui_xml {
-struct Node {
+struct Node { // NOLINT(bugprone-exception-escape)
   std::string tag;
   std::unordered_map<std::string, std::string> attrs;
   std::vector<Node> children;

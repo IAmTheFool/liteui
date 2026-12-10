@@ -86,7 +86,7 @@ public:
 
 private:
   bool move(float x, float y);
-  void fire(View &v, const DropHandler &h, float x, float y);
+  void fire(View &v, const DropHandler &h, float x, float y) const;
   void after() {
     if (afterHandlers)
       afterHandlers();
